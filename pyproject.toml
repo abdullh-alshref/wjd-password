@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "wjd-password"
+version = "0.1.0"
+description = "Local zero-knowledge CLI password manager"
+requires-python = ">=3.10"
+dependencies = [
+    "cryptography",
+    "argon2-cffi",
+    "pyperclip",
+]
+
+[project.scripts]
+wjd = "wjd_pass.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["wjd_pass*"]
