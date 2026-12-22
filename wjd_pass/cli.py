@@ -46,15 +46,15 @@ def _session_status() -> tuple[str, str]:
             pass
     return "LOCKED", C_RED
 
-
 def print_banner() -> None:
     status_text, status_color = _session_status()
-    w = 46
+    w = 54
     line = "─" * w
-    print()
+    author_line = "by Abdullah Shaker · github.com/abdullh-alshref"
     print(f"{C_CYAN}┌{line}┐{C_RESET}")
-    print(f"{C_CYAN}│{C_RESET}  {C_BOLD}wjd password{C_RESET}  {C_DIM}v0.1.0{C_RESET}{' ' * (w - 22)}{C_CYAN}│{C_RESET}")
-    print(f"{C_CYAN}│{C_RESET}  {C_DIM}Argon2id · HKDF-SHA256 · AES-256-GCM{C_RESET}{' ' * (w - 38)}{C_CYAN}│{C_RESET}")
+    print(f"{C_CYAN}│{C_RESET}  {C_BOLD}wjd password{C_RESET}  {C_DIM}v0.1.0{C_RESET}{' ' * max(0, w - 22)}{C_CYAN}│{C_RESET}")
+    print(f"{C_CYAN}│{C_RESET}  {C_DIM}Argon2id · HKDF-SHA256 · AES-256-GCM{C_RESET}{' ' * max(0, w - 38)}{C_CYAN}│{C_RESET}")
+    print(f"{C_CYAN}│{C_RESET}  {C_DIM}{author_line}{C_RESET}{' ' * max(0, w - 2 - len(author_line))}{C_CYAN}│{C_RESET}")
     print(f"{C_CYAN}├{line}┤{C_RESET}")
     pad = max(0, w - 10 - len(status_text))
     print(f"{C_CYAN}│{C_RESET}  Status: {status_color}{C_BOLD}{status_text}{C_RESET}{' ' * pad}{C_CYAN}│{C_RESET}")
