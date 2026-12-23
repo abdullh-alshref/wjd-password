@@ -1,257 +1,1322 @@
+"""Command-line interface for wjd password."""
+
+from __future__ import annotations
+
 import argparse
+import copy
 import getpass
 import json
-import subprocess
+import os
 import sys
-import threading
-import time
+from datetime import datetime, timezone
+from pathlib import Path
+
 from cryptography.exceptions import InvalidTag
-from wjd_pass.generator import generate_password
+
+from wjd_pass import __version__
+from wjd_pass.clipboard import copy_to_clipboard, schedule_clipboard_clear
+from wjd_pass.crypto import (
+    ARGON2_MEMORY_COST,
+    ARGON2_PARALLELISM,
+    ARGON2_TIME_COST,
+    MAGIC,
+)
+from wjd_pass.generator import (
+    generate_passphrase,
+    generate_password,
+    password_strength,
+    strength_bar,
+)
 from wjd_pass.storage import (
-    DEFAULT_SESSION_PATH,
+    BACKUP_DIR,
     DEFAULT_VAULT_PATH,
+    HISTORY_LIMIT,
     SESSION_TTL_SECONDS,
     clear_session,
+    create_backup,
     create_session,
+    export_vault_file,
     get_active_session,
     load_vault,
     load_vault_with_key,
+    now_iso,
     save_vault,
     save_vault_with_key,
+    session_remaining,
     vault_exists,
 )
 
-# ANSI colors (enabled only on TTY)
 _TTY = sys.stdout.isatty()
-C_RESET = "\033[0m" if _TTY else ""
-C_BOLD = "\033[1m" if _TTY else ""
-C_DIM = "\033[2m" if _TTY else ""
-C_CYAN = "\033[36m" if _TTY else ""
-C_GREEN = "\033[32m" if _TTY else ""
-C_YELLOW = "\033[33m" if _TTY else ""
-C_RED = "\033[31m" if _TTY else ""
+
+
+def _c(code: str) -> str:
+    return code if _TTY else ""
+
+
+C_RESET = _c("\033[0m")
+C_BOLD = _c("\033[1m")
+C_DIM = _c("\033[2m")
+C_CYAN = _c("\033[36m")
+C_GREEN = _c("\033[32m")
+C_YELLOW = _c("\033[33m")
+C_RED = _c("\033[31m")
+
+CLIPBOARD_TTL = int(os.environ.get("WJD_CLIPBOARD_TTL", "20") or "20")
+
+
+class CliError(Exception):
+    """A user-facing error that should exit cleanly with status 1."""
+
+
+# ---------------------------------------------------------------------------
+# Formatting helpers
+# ---------------------------------------------------------------------------
+
+def _strength_badge(info: dict) -> str:
+    color = {0: C_RED, 1: C_RED, 2: C_YELLOW, 3: C_GREEN, 4: C_CYAN}.get(
+        info.get("score", 0), C_RESET
+    )
+    return (
+        f"{color}{info.get('label', 'Unknown')} {strength_bar(info.get('score', 0))}"
+        f"{C_RESET} {C_DIM}{info.get('entropy_bits', 0):.0f} bits{C_RESET}"
+    )
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _fmt_time(value: str | None) -> str:
+    dt = _parse_iso(value)
+    if dt is None:
+        return "—"
+    return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _days_since(value: str | None) -> int | None:
+    dt = _parse_iso(value)
+    if dt is None:
+        return None
+    return max(0, int((datetime.now(timezone.utc) - dt).total_seconds() // 86400))
+
+
+def _trunc(text: object, width: int) -> str:
+    s = str(text)
+    if len(s) <= width:
+        return s
+    return s[: max(0, width - 1)] + "…"
+
+
+def _print_table(headers: list[str], rows: list[list[object]]) -> None:
+    if not rows:
+        return
+    widths = [
+        max(len(headers[i]), max(len(str(row[i])) for row in rows))
+        for i in range(len(headers))
+    ]
+    head = "  ".join(f"{h:<{widths[i]}}" for i, h in enumerate(headers))
+    print(f"{C_BOLD}{head}{C_RESET}")
+    print(f"{C_DIM}{'  '.join('─' * w for w in widths)}{C_RESET}")
+    for row in rows:
+        print("  ".join(f"{str(row[i]):<{widths[i]}}" for i in range(len(headers))))
+
+
+def _ok(message: str) -> None:
+    print(f"{C_GREEN}✓{C_RESET} {message}")
+
+
+def _warn(message: str) -> None:
+    print(f"{C_YELLOW}!{C_RESET} {message}")
+
+
+def _err(message: str) -> None:
+    print(f"{C_RED}✗{C_RESET} {message}", file=sys.stderr)
+
+
+def _confirm(prompt: str, default: bool = False) -> bool:
+    suffix = " [Y/n]: " if default else " [y/N]: "
+    try:
+        answer = input(prompt + suffix).strip().lower()
+    except EOFError:
+        return default
+    if not answer:
+        return default
+    return answer in ("y", "yes")
 
 
 def _session_status() -> tuple[str, str]:
     if not vault_exists():
         return "NOT INITIALIZED", C_YELLOW
-    if DEFAULT_SESSION_PATH.exists():
-        try:
-            payload = json.loads(DEFAULT_SESSION_PATH.read_text(encoding="utf-8"))
-            remaining = int(float(payload["expires_at"]) - time.time())
-            if remaining > 0:
-                mins, secs = divmod(remaining, 60)
-                return f"UNLOCKED ({mins}m {secs:02d}s)", C_GREEN
-        except Exception:
-            pass
+    remaining = session_remaining()
+    if remaining > 0:
+        mins, secs = divmod(remaining, 60)
+        return f"UNLOCKED ({mins}m {secs:02d}s)", C_GREEN
     return "LOCKED", C_RED
+
+
+# ---------------------------------------------------------------------------
+# Banner
+# ---------------------------------------------------------------------------
 
 def print_banner() -> None:
     status_text, status_color = _session_status()
-    w = 54
-    line = "─" * w
-    author_line = "by Abdullah Shaker · github.com/abdullh-alshref"
-    print(f"{C_CYAN}┌{line}┐{C_RESET}")
-    print(f"{C_CYAN}│{C_RESET}  {C_BOLD}wjd password{C_RESET}  {C_DIM}v0.1.0{C_RESET}{' ' * max(0, w - 22)}{C_CYAN}│{C_RESET}")
-    print(f"{C_CYAN}│{C_RESET}  {C_DIM}Argon2id · HKDF-SHA256 · AES-256-GCM{C_RESET}{' ' * max(0, w - 38)}{C_CYAN}│{C_RESET}")
-    print(f"{C_CYAN}│{C_RESET}  {C_DIM}{author_line}{C_RESET}{' ' * max(0, w - 2 - len(author_line))}{C_CYAN}│{C_RESET}")
-    print(f"{C_CYAN}├{line}┤{C_RESET}")
-    pad = max(0, w - 10 - len(status_text))
-    print(f"{C_CYAN}│{C_RESET}  Status: {status_color}{C_BOLD}{status_text}{C_RESET}{' ' * pad}{C_CYAN}│{C_RESET}")
-    print(f"{C_CYAN}├{line}┤{C_RESET}")
-    cmds = [
+    width = 58
+    bar = "─" * width
+
+    def row(plain: str, colored: str | None = None) -> None:
+        colored = plain if colored is None else colored
+        pad = max(0, width - 1 - len(plain))
+        print(f"{C_CYAN}│{C_RESET} {colored}{C_RESET}{' ' * pad}{C_CYAN}│{C_RESET}")
+
+    print(f"{C_CYAN}┌{bar}┐{C_RESET}")
+    row(f"wjd password  v{__version__}", f"{C_BOLD}wjd password{C_RESET}  {C_DIM}v{__version__}{C_RESET}")
+    row("Argon2id · HKDF-SHA256 · AES-256-GCM", f"{C_DIM}Argon2id · HKDF-SHA256 · AES-256-GCM{C_RESET}")
+    author = "by Abdullah Shaker · github.com/abdullh-alshref"
+    row(author, f"{C_DIM}{author}{C_RESET}")
+    print(f"{C_CYAN}├{bar}┤{C_RESET}")
+    row(f"Status: {status_text}", f"Status: {status_color}{C_BOLD}{status_text}{C_RESET}")
+    print(f"{C_CYAN}├{bar}┤{C_RESET}")
+    commands = [
         ("init", "Create a new encrypted vault"),
-        ("unlock", "Open session (default 5 min)"),
-        ("lock", "Lock and clear active session"),
-        ("add <name>", "Add or update an account"),
-        ("get <name>", "Copy password to clipboard"),
-        ("rm <name>", "Remove a saved account"),
-        ("list", "List saved account names"),
-        ("gen", "Generate a strong password"),
+        ("unlock", "Unlock a timed session"),
+        ("lock", "Lock and clear the session"),
+        ("status", "Show vault and session status"),
+        ("add", "Add or update a credential"),
+        ("get", "Retrieve and copy a password"),
+        ("edit", "Edit metadata or rotate password"),
+        ("list", "List saved accounts"),
+        ("search", "Search accounts, URLs, tags"),
+        ("gen", "Generate strong passwords"),
+        ("audit", "Check weak, reused, stale passwords"),
+        ("backup", "Create an encrypted vault backup"),
+        ("rekey", "Change the master password"),
     ]
-    for cmd, desc in cmds:
-        row = f"  {cmd:<12} {desc}"
-        print(f"{C_CYAN}│{C_RESET}{C_BOLD}  {cmd:<12}{C_RESET} {C_DIM}{desc}{C_RESET}{' ' * max(0, w - len(row))}{C_CYAN}│{C_RESET}")
-    print(f"{C_CYAN}└{line}┘{C_RESET}")
-    print(f"  {C_DIM}Quick start:{C_RESET} wjd init  {C_DIM}→{C_RESET}  wjd add github -u user")
+    for cmd, desc in commands:
+        plain = f"{cmd:<10} {desc}"
+        colored = f"{C_BOLD}{cmd:<10}{C_RESET} {C_DIM}{desc}{C_RESET}"
+        row(plain, colored)
+    print(f"{C_CYAN}└{bar}┘{C_RESET}")
+    print(
+        f"  {C_DIM}Quick start:{C_RESET} wjd init  {C_DIM}→{C_RESET}  "
+        f"wjd add github -u user  {C_DIM}→{C_RESET}  wjd get github"
+    )
+    print(f"  {C_DIM}All commands:{C_RESET} wjd --help")
     print()
 
 
-def copy_and_clear(secret: str, seconds: int = 20) -> None:
-    copied = False
-    try:
-        import pyperclip
-        pyperclip.copy(secret)
-        copied = True
-    except Exception:
-        for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "-b"]):
-            try:
-                subprocess.run(cmd, input=secret.encode("utf-8"), check=True)
-                copied = True
-                break
-            except Exception:
-                continue
+# ---------------------------------------------------------------------------
+# Clipboard and vault helpers
+# ---------------------------------------------------------------------------
 
-    if not copied:
-        print(f"{C_YELLOW}!{C_RESET} Clipboard unavailable (install xclip/xsel).")
-        return
-
-    print(f"{C_GREEN}✓{C_RESET} Copied to clipboard {C_DIM}(clears in {seconds}s){C_RESET}")
-
-    def clear_later() -> None:
-        try:
-            import pyperclip
-            if pyperclip.paste() == secret:
-                pyperclip.copy("")
-        except Exception:
-            pass
-
-    timer = threading.Timer(seconds, clear_later)
-    timer.daemon = True
-    timer.start()
+def _copy(secret: str, *, label: str = "Copied password to clipboard", quiet: bool = False) -> bool:
+    if not copy_to_clipboard(secret):
+        return False
+    scheduled = False
+    if CLIPBOARD_TTL > 0:
+        scheduled = schedule_clipboard_clear(secret, CLIPBOARD_TTL)
+    if not quiet:
+        extra = f" {C_DIM}(clears in {CLIPBOARD_TTL}s){C_RESET}" if scheduled else ""
+        print(f"{C_GREEN}✓{C_RESET} {label}{extra}")
+    return True
 
 
-def unlock_vault(path=DEFAULT_VAULT_PATH):
-    if not vault_exists(path):
-        print(f"{C_YELLOW}!{C_RESET} Vault not found. Run: {C_BOLD}wjd init{C_RESET}")
-        sys.exit(1)
+def unlock_vault() -> tuple[str, object, bytes | None, dict]:
+    """Return (mode, secret, salt, data), using an active session when available."""
+    if not vault_exists():
+        raise CliError("Vault not found. Run: wjd init")
 
     session = get_active_session()
     if session is not None:
         key, salt = session
         try:
-            data = load_vault_with_key(key, path)
-            return ("key", key, salt, data)
-        except InvalidTag:
+            data = load_vault_with_key(key, DEFAULT_VAULT_PATH)
+            return "key", key, salt, data
+        except (InvalidTag, ValueError):
             clear_session()
 
-    master = getpass.getpass("Master Password: ")
-    try:
-        data = load_vault(master, path)
-        return ("master", master, None, data)
-    except InvalidTag:
-        print(f"{C_RED}✗{C_RESET} Invalid master password or vault file tampered.")
-        sys.exit(1)
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(prog="wjd", description="wjd password CLI")
-    sub = parser.add_subparsers(dest="cmd")
-
-    sub.add_parser("init", help="Create a new encrypted vault")
-
-    p_unlock = sub.add_parser("unlock", help="Unlock vault session for 5 minutes")
-    p_unlock.add_argument("-t", "--ttl", type=int, default=SESSION_TTL_SECONDS)
-
-    sub.add_parser("lock", help="Lock and clear active vault session")
-
-    p_gen = sub.add_parser("gen", help="Generate and copy a strong password")
-    p_gen.add_argument("-l", "--length", type=int, default=24)
-
-    p_add = sub.add_parser("add", help="Add or update a service entry")
-    p_add.add_argument("service")
-    p_add.add_argument("-u", "--username", required=True)
-    p_add.add_argument("-l", "--length", type=int, default=24)
-
-    p_get = sub.add_parser("get", help="Copy service password to clipboard")
-    p_get.add_argument("service")
-
-    p_rm = sub.add_parser("rm", help="Remove a saved service entry")
-    p_rm.add_argument("service")
-
-    sub.add_parser("list", help="List saved service names")
-
-    args = parser.parse_args()
-    if not args.cmd:
-        print_banner()
-        return
-
-    if args.cmd == "init":
-        if vault_exists():
-            print(f"{C_YELLOW}!{C_RESET} Vault already exists.")
-            return
-        m1 = getpass.getpass("New Master Password: ")
-        m2 = getpass.getpass("Confirm Master Password: ")
-        if m1 != m2 or len(m1) < 10:
-            print(f"{C_RED}✗{C_RESET} Passwords must match and be at least 10 characters.")
-            return
-        save_vault({"entries": {}}, m1)
-        print(f"{C_GREEN}✓{C_RESET} Vault initialized at {C_DIM}{DEFAULT_VAULT_PATH}{C_RESET}")
-
-    elif args.cmd == "unlock":
-        if not vault_exists():
-            print(f"{C_YELLOW}!{C_RESET} Vault not found. Run: {C_BOLD}wjd init{C_RESET}")
-            return
+    attempts = 3 if sys.stdin.isatty() else 1
+    for _ in range(attempts):
         master = getpass.getpass("Master Password: ")
         try:
-            create_session(master, ttl_seconds=args.ttl)
-            print(f"{C_GREEN}✓{C_RESET} Vault unlocked for {args.ttl // 60}m.")
+            data = load_vault(master, DEFAULT_VAULT_PATH)
+            return "master", master, None, data
         except InvalidTag:
-            print(f"{C_RED}✗{C_RESET} Invalid master password or vault file tampered.")
-            sys.exit(1)
+            _err("Invalid master password or vault was tampered with.")
+    raise CliError("Authentication failed.")
 
-    elif args.cmd == "lock":
-        clear_session()
-        print(f"{C_GREEN}✓{C_RESET} Vault locked.")
 
-    elif args.cmd == "gen":
-        pw = generate_password(args.length)
-        copy_and_clear(pw)
+def save_unlocked(mode: str, secret: object, salt: bytes | None, data: dict) -> None:
+    if mode == "key" and isinstance(secret, bytes) and salt is not None:
+        save_vault_with_key(data, secret, salt)
+    elif isinstance(secret, str):
+        save_vault(data, secret)
+    else:
+        raise CliError("Invalid session state. Run: wjd lock")
 
-    elif args.cmd == "add":
-        mode, secret_or_key, salt, data = unlock_vault()
-        choice = input("Generate password automatically? [Y/n]: ").strip().lower()
-        if choice == "n":
-            pw = getpass.getpass("Password: ")
-        else:
-            pw = generate_password(args.length)
-        data.setdefault("entries", {})[args.service] = {
-            "username": args.username,
-            "password": pw,
-        }
-        if mode == "key":
-            save_vault_with_key(data, secret_or_key, salt)
-        else:
-            save_vault(data, secret_or_key)
-        print(f"{C_GREEN}✓{C_RESET} Saved {C_BOLD}{args.service}{C_RESET}.")
-        copy_and_clear(pw)
 
-    elif args.cmd == "get":
-        _, _, _, data = unlock_vault()
-        entry = data.get("entries", {}).get(args.service)
-        if not entry:
-            print(f"{C_YELLOW}!{C_RESET} Entry '{args.service}' not found.")
-            return
-        print(f"Username: {C_BOLD}{entry['username']}{C_RESET}")
-        copy_and_clear(entry["password"])
+def _ask_new_master(prompt: str = "New Master Password: ") -> str:
+    first = getpass.getpass(prompt)
+    second = getpass.getpass("Confirm Master Password: ")
+    if first != second:
+        raise CliError("Passwords do not match.")
+    if len(first) < 12:
+        raise CliError("Master password must be at least 12 characters.")
+    info = password_strength(first)
+    if info["score"] < 2:
+        raise CliError(
+            f"Master password is too weak ({info['label']}). "
+            "Use a longer mixed password or passphrase."
+        )
+    print(f"  {C_DIM}Master strength:{C_RESET} {_strength_badge(info)}")
+    return first
 
-    elif args.cmd == "rm":
-        mode, secret_or_key, salt, data = unlock_vault()
-        entries = data.get("entries", {})
-        if args.service not in entries:
-            print(f"{C_YELLOW}!{C_RESET} Entry '{args.service}' not found.")
-            return
-        confirm = input(f"Delete '{args.service}'? [y/N]: ").strip().lower()
-        if confirm != "y":
+
+# ---------------------------------------------------------------------------
+# Option helpers
+# ---------------------------------------------------------------------------
+
+def _add_tag_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-t", "--tag", action="append", default=None, metavar="TAG",
+        help="Tag entry (repeatable)",
+    )
+    parser.add_argument(
+        "--tags", default=None, metavar="TAG1,TAG2",
+        help="Comma-separated list of tags",
+    )
+
+
+def _add_gen_options(parser: argparse.ArgumentParser, length_default: int = 24) -> None:
+    parser.add_argument(
+        "-l", "--length", type=int, default=length_default,
+        help=f"Password length (default: {length_default})",
+    )
+    parser.add_argument("--no-symbols", action="store_true", help="Exclude symbols")
+    parser.add_argument("--no-digits", action="store_true", help="Exclude digits")
+    parser.add_argument("--no-upper", action="store_true", help="Exclude uppercase letters")
+    parser.add_argument("--no-lower", action="store_true", help="Exclude lowercase letters")
+    parser.add_argument(
+        "--avoid-ambiguous", action="store_true",
+        help="Avoid ambiguous characters such as O/0, l/1, I",
+    )
+    parser.add_argument("--passphrase", action="store_true", help="Generate a word passphrase")
+    parser.add_argument("--words", type=int, default=5, help="Words in passphrase (default: 5)")
+    parser.add_argument("--separator", default="-", help="Passphrase word separator (default: -)")
+    parser.add_argument("--capitalize", action="store_true", help="Capitalize passphrase words")
+
+
+def _collect_tags(args: argparse.Namespace) -> list[str]:
+    tags: list[str] = []
+    if getattr(args, "tag", None):
+        tags.extend(args.tag)
+    if getattr(args, "tags", None):
+        tags.extend(args.tags.split(","))
+    return sorted({t.strip() for t in tags if t and t.strip()})
+
+
+def _has_tag_args(args: argparse.Namespace) -> bool:
+    return bool(
+        getattr(args, "tag", None)
+        or getattr(args, "tags", None)
+        or getattr(args, "clear_tags", False)
+    )
+
+
+def _generate_from_args(args: argparse.Namespace) -> str:
+    if getattr(args, "passphrase", False):
+        return generate_passphrase(
+            getattr(args, "words", 5) or 5,
+            getattr(args, "separator", "-") or "-",
+            getattr(args, "capitalize", False),
+        )
+    return generate_password(
+        getattr(args, "length", 24) or 24,
+        use_lower=not getattr(args, "no_lower", False),
+        use_upper=not getattr(args, "no_upper", False),
+        use_digits=not getattr(args, "no_digits", False),
+        use_symbols=not getattr(args, "no_symbols", False),
+        avoid_ambiguous=getattr(args, "avoid_ambiguous", False),
+    )
+
+
+def _entry_public(name: str, entry: dict) -> dict:
+    info = password_strength(entry.get("password", ""))
+    return {
+        "name": name,
+        "username": entry.get("username", ""),
+        "url": entry.get("url", ""),
+        "notes": entry.get("notes", ""),
+        "tags": list(entry.get("tags", [])),
+        "created_at": entry.get("created_at", ""),
+        "updated_at": entry.get("updated_at", ""),
+        "password_updated_at": entry.get("password_updated_at", ""),
+        "strength": {
+            "score": info["score"],
+            "label": info["label"],
+            "entropy_bits": info["entropy_bits"],
+        },
+    }
+
+
+def _sort_entries(items: list[tuple[str, dict]], sort_key: str, reverse: bool) -> list[str]:
+    def key(pair: tuple[str, dict]):
+        name, entry = pair
+        if sort_key == "updated":
+            return (entry.get("updated_at", ""), name.lower())
+        if sort_key == "created":
+            return (entry.get("created_at", ""), name.lower())
+        if sort_key == "strength":
+            info = password_strength(entry.get("password", ""))
+            return (info["score"], name.lower())
+        return (name.lower(),)
+
+    return [name for name, _ in sorted(items, key=key, reverse=reverse)]
+
+
+def _render_entries(
+    names: list[str],
+    entries: dict,
+    *,
+    verbose: bool = False,
+    as_json: bool = False,
+    title: str = "Saved accounts",
+) -> None:
+    if as_json:
+        print(json.dumps([_entry_public(n, entries[n]) for n in names], indent=2, ensure_ascii=False))
+        return
+    if not names:
+        print(f"{C_DIM}No entries found.{C_RESET}")
+        return
+    print(f"{C_BOLD}{title} ({len(names)}):{C_RESET}")
+    headers = ["NAME", "USERNAME", "STRENGTH", "TAGS", "UPDATED"]
+    rows: list[list[object]] = []
+    for name in names:
+        entry = entries[name]
+        info = password_strength(entry.get("password", ""))
+        row: list[object] = [
+            _trunc(name, 28),
+            _trunc(entry.get("username", "") or "—", 24),
+            info["label"],
+            _trunc(", ".join(entry.get("tags", [])) or "—", 28),
+            _fmt_time(entry.get("updated_at")),
+        ]
+        if verbose:
+            if len(headers) == 5:
+                headers.extend(["URL", "CREATED", "PW AGE"])
+            age = _days_since(entry.get("password_updated_at") or entry.get("updated_at"))
+            row.extend([
+                _trunc(entry.get("url", "") or "—", 36),
+                _fmt_time(entry.get("created_at")),
+                f"{age}d" if age is not None else "—",
+            ])
+        rows.append(row)
+    _print_table(headers, rows)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_init(_args: argparse.Namespace) -> int:
+    if vault_exists():
+        raise CliError(
+            f"Vault already exists at {DEFAULT_VAULT_PATH}. Refusing to overwrite it."
+        )
+    master = _ask_new_master()
+    save_vault({"entries": {}}, master)
+    _ok(f"Vault initialized at {C_DIM}{DEFAULT_VAULT_PATH}{C_RESET}")
+    print(f"  {C_DIM}Tip:{C_RESET} run 'wjd backup' after adding your accounts.")
+    return 0
+
+
+def cmd_unlock(args: argparse.Namespace) -> int:
+    if not vault_exists():
+        raise CliError("Vault not found. Run: wjd init")
+    master = getpass.getpass("Master Password: ")
+    try:
+        create_session(master, ttl_seconds=args.ttl)
+    except InvalidTag:
+        raise CliError("Invalid master password or vault was tampered with.")
+    mins, secs = divmod(args.ttl, 60)
+    expiry = datetime.fromtimestamp(datetime.now().timestamp() + args.ttl).strftime("%H:%M:%S")
+    _ok(f"Vault unlocked for {mins}m {secs:02d}s {C_DIM}(until {expiry}){C_RESET}")
+    return 0
+
+
+def cmd_lock(_args: argparse.Namespace) -> int:
+    clear_session()
+    _ok("Vault locked and session cleared.")
+    return 0
+
+
+def cmd_status(_args: argparse.Namespace) -> int:
+    print(f"{C_BOLD}Vault:{C_RESET} {DEFAULT_VAULT_PATH}")
+    if not vault_exists():
+        _warn("Vault not initialized. Run: wjd init")
+        return 0
+    st = DEFAULT_VAULT_PATH.stat()
+    print(f"  Size    : {st.st_size} bytes")
+    print(f"  Created : {datetime.fromtimestamp(st.st_ctime).strftime('%Y-%m-%d %H:%M:%S')}")
+    print(f"  Modified: {datetime.fromtimestamp(st.st_mtime).strftime('%Y-%m-%d %H:%M:%S')}")
+    remaining = session_remaining()
+    if remaining > 0:
+        mins, secs = divmod(remaining, 60)
+        print(f"  Session : {C_GREEN}{C_BOLD}UNLOCKED{C_RESET} ({mins}m {secs:02d}s remaining)")
+        session = get_active_session()
+        if session is not None:
+            try:
+                data = load_vault_with_key(session[0], DEFAULT_VAULT_PATH)
+                print(f"  Entries : {len(data.get('entries', {}))}")
+            except Exception:
+                pass
+    else:
+        print(f"  Session : {C_RED}{C_BOLD}LOCKED{C_RESET}")
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    mode, secret, salt, data = unlock_vault()
+    entries = data.setdefault("entries", {})
+    existing = entries.get(args.service)
+
+    if existing and not args.force:
+        if not sys.stdin.isatty():
+            raise CliError(f"Entry '{args.service}' exists. Use --force to update it.")
+        if not _confirm(f"Entry '{args.service}' exists. Update it?"):
             print(f"{C_DIM}Cancelled.{C_RESET}")
-            return
-        del entries[args.service]
-        if mode == "key":
-            save_vault_with_key(data, secret_or_key, salt)
-        else:
-            save_vault(data, secret_or_key)
-        print(f"{C_GREEN}✓{C_RESET} Removed {C_BOLD}{args.service}{C_RESET}.")
+            return 1
 
-    elif args.cmd == "list":
-        _, _, _, data = unlock_vault()
-        names = sorted(data.get("entries", {}).keys())
-        if not names:
+    if args.username is not None:
+        username = args.username
+    elif existing:
+        username = existing.get("username", "")
+    elif sys.stdin.isatty():
+        username = input("Username: ").strip()
+    else:
+        username = ""
+
+    url = args.url if args.url is not None else (existing.get("url", "") if existing else "")
+    notes = args.notes if args.notes is not None else (existing.get("notes", "") if existing else "")
+    tags = (
+        _collect_tags(args)
+        if _has_tag_args(args)
+        else list(existing.get("tags", [])) if existing else []
+    )
+
+    if args.keep_password and existing:
+        pw = existing.get("password", "")
+        pw_changed = False
+    elif args.manual:
+        pw = getpass.getpass("Password: ")
+        if not pw:
+            raise CliError("Password cannot be empty.")
+        if pw != getpass.getpass("Confirm Password: "):
+            raise CliError("Passwords do not match.")
+        pw_changed = True
+    else:
+        pw = _generate_from_args(args)
+        pw_changed = True
+
+    now = now_iso()
+    if existing:
+        if pw_changed and existing.get("password") and pw != existing.get("password"):
+            old_info = password_strength(existing.get("password", ""))
+            history = existing.setdefault("history", [])
+            history.append({
+                "password": existing.get("password", ""),
+                "replaced_at": now,
+                "strength": old_info["label"],
+            })
+            existing["history"] = history[-HISTORY_LIMIT:]
+        existing.update({
+            "username": username,
+            "url": url,
+            "notes": notes,
+            "tags": sorted(set(tags)),
+            "updated_at": now,
+        })
+        if pw_changed:
+            existing["password"] = pw
+            existing["password_updated_at"] = now
+        existing.setdefault("created_at", now)
+        existing.setdefault("password_updated_at", existing["updated_at"])
+        action = "Updated"
+    else:
+        entries[args.service] = {
+            "username": username,
+            "password": pw,
+            "url": url,
+            "notes": notes,
+            "tags": sorted(set(tags)),
+            "created_at": now,
+            "updated_at": now,
+            "password_updated_at": now,
+            "history": [],
+        }
+        action = "Saved"
+
+    save_unlocked(mode, secret, salt, data)
+    who = f" {C_DIM}({username}){C_RESET}" if username else ""
+    _ok(f"{action} {C_BOLD}{args.service}{C_RESET}{who}")
+
+    info = password_strength(pw)
+    print(f"  Strength: {_strength_badge(info)}")
+    if not args.no_copy:
+        if not _copy(pw):
+            _warn("Clipboard unavailable; here is the password:")
+            print(f"  {C_BOLD}{pw}{C_RESET}")
+    return 0
+
+
+def cmd_get(args: argparse.Namespace) -> int:
+    _, _, _, data = unlock_vault()
+    entry = data.get("entries", {}).get(args.service)
+    if not isinstance(entry, dict):
+        raise CliError(f"Entry '{args.service}' not found.")
+
+    if args.field:
+        value = entry.get(args.field, "")
+        if isinstance(value, list):
+            value = ",".join(value)
+        print(value)
+        return 0
+
+    info = password_strength(entry.get("password", ""))
+    print(f"{C_BOLD}{args.service}{C_RESET}")
+    print(f"  Username : {entry.get('username') or '—'}")
+    if entry.get("url"):
+        print(f"  URL      : {entry['url']}")
+    if entry.get("tags"):
+        print(f"  Tags     : {', '.join(entry['tags'])}")
+    if entry.get("notes"):
+        print(f"  Notes    : {entry['notes']}")
+    print(f"  Updated  : {_fmt_time(entry.get('updated_at'))}")
+    print(f"  Strength : {_strength_badge(info)}")
+
+    if args.show:
+        print(f"  Password : {C_BOLD}{entry.get('password', '')}{C_RESET}")
+        if args.copy:
+            _copy(entry.get("password", ""))
+    else:
+        if not _copy(entry.get("password", "")):
+            raise CliError("Clipboard unavailable. Use --show to print the password.")
+    return 0
+
+
+def cmd_edit(args: argparse.Namespace) -> int:
+    mode, secret, salt, data = unlock_vault()
+    entries = data.get("entries", {})
+    entry = entries.get(args.service)
+    if not isinstance(entry, dict):
+        raise CliError(f"Entry '{args.service}' not found.")
+
+    changed = False
+    if args.username is not None:
+        entry["username"] = args.username
+        changed = True
+    if args.url is not None:
+        entry["url"] = args.url
+        changed = True
+    if args.notes is not None:
+        entry["notes"] = args.notes
+        changed = True
+    if args.clear_tags:
+        entry["tags"] = []
+        changed = True
+    elif _has_tag_args(args):
+        entry["tags"] = _collect_tags(args)
+        changed = True
+
+    pw_changed = False
+    want_pw = args.generate or args.manual or args.passphrase
+    if want_pw:
+        if args.manual:
+            pw = getpass.getpass("New Password: ")
+            if not pw:
+                raise CliError("Password cannot be empty.")
+            if pw != getpass.getpass("Confirm New Password: "):
+                raise CliError("Passwords do not match.")
+        else:
+            pw = _generate_from_args(args)
+        if pw != entry.get("password"):
+            now = now_iso()
+            old_info = password_strength(entry.get("password", ""))
+            history = entry.setdefault("history", [])
+            history.append({
+                "password": entry.get("password", ""),
+                "replaced_at": now,
+                "strength": old_info["label"],
+            })
+            entry["history"] = history[-HISTORY_LIMIT:]
+            entry["password"] = pw
+            entry["password_updated_at"] = now
+            pw_changed = True
+            changed = True
+
+    if not changed:
+        raise CliError(
+            "Nothing to update. Use -u/--url/--notes/--tag/--clear-tags/--generate/--manual."
+        )
+
+    entry["updated_at"] = now_iso()
+    save_unlocked(mode, secret, salt, data)
+    _ok(f"Updated {C_BOLD}{args.service}{C_RESET}")
+    if pw_changed:
+        info = password_strength(entry["password"])
+        print(f"  Strength: {_strength_badge(info)}")
+        if not args.no_copy and not _copy(entry["password"]):
+            _warn("Clipboard unavailable; here is the new password:")
+            print(f"  {C_BOLD}{entry['password']}{C_RESET}")
+    return 0
+
+
+def cmd_rm(args: argparse.Namespace) -> int:
+    mode, secret, salt, data = unlock_vault()
+    entries = data.get("entries", {})
+    if args.service not in entries:
+        raise CliError(f"Entry '{args.service}' not found.")
+    if not args.yes and not _confirm(f"Delete '{args.service}'?"):
+        print(f"{C_DIM}Cancelled.{C_RESET}")
+        return 1
+    del entries[args.service]
+    save_unlocked(mode, secret, salt, data)
+    _ok(f"Removed {C_BOLD}{args.service}{C_RESET}")
+    return 0
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    _, _, _, data = unlock_vault()
+    entries = data.get("entries", {})
+    items = list(entries.items())
+    if args.tag:
+        items = [(n, e) for n, e in items if args.tag in e.get("tags", [])]
+    if not items:
+        if args.json:
+            print("[]")
+        else:
             print(f"{C_DIM}No entries saved.{C_RESET}")
-            return
-        print(f"{C_BOLD}Saved accounts ({len(names)}):{C_RESET}")
-        for name in names:
-            print(f"  {C_CYAN}•{C_RESET} {name}")
+        return 0
+    names = _sort_entries(items, args.sort, args.reverse)
+    _render_entries(
+        names, entries,
+        verbose=args.verbose,
+        as_json=args.json,
+        title="Saved accounts" if not args.tag else f"Accounts tagged '{args.tag}'",
+    )
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    _, _, _, data = unlock_vault()
+    entries = data.get("entries", {})
+    query = args.query.lower()
+    matched: list[tuple[str, dict]] = []
+    for name, entry in entries.items():
+        haystack = " ".join([
+            name,
+            str(entry.get("username", "")),
+            str(entry.get("url", "")),
+            str(entry.get("notes", "")),
+            " ".join(entry.get("tags", [])),
+        ]).lower()
+        if query in haystack:
+            matched.append((name, entry))
+    if args.json:
+        print(json.dumps(
+            [_entry_public(n, entries[n]) for n in sorted(n for n, _ in matched)],
+            indent=2, ensure_ascii=False,
+        ))
+        return 0
+    if not matched:
+        print(f"{C_DIM}No matches for '{args.query}'.{C_RESET}")
+        return 0
+    names = _sort_entries(matched, "name", args.reverse)
+    _render_entries(
+        names, entries,
+        verbose=args.verbose,
+        as_json=False,
+        title=f"Search results for '{args.query}'",
+    )
+    return 0
+
+
+def cmd_tags(args: argparse.Namespace) -> int:
+    _, _, _, data = unlock_vault()
+    counts: dict[str, int] = {}
+    for entry in data.get("entries", {}).values():
+        for tag in entry.get("tags", []):
+            counts[tag] = counts.get(tag, 0) + 1
+    if args.json:
+        print(json.dumps(dict(sorted(counts.items())), indent=2, ensure_ascii=False))
+        return 0
+    if not counts:
+        print(f"{C_DIM}No tags in use.{C_RESET}")
+        return 0
+    rows = [[tag, count] for tag, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+    _print_table(["TAG", "COUNT"], rows)
+    return 0
+
+
+def cmd_gen(args: argparse.Namespace) -> int:
+    if args.length_pos is not None:
+        args.length = args.length_pos
+    if args.count < 1 or args.count > 100:
+        raise CliError("--count must be between 1 and 100")
+
+    passwords = [_generate_from_args(args) for _ in range(args.count)]
+    if args.count == 1:
+        pw = passwords[0]
+        print(f"{C_BOLD}{pw}{C_RESET}")
+        print(f"  Strength: {_strength_badge(password_strength(pw))}")
+        if not args.no_copy and not _copy(pw):
+            _warn("Clipboard unavailable; copy the password printed above.")
+    else:
+        for index, pw in enumerate(passwords, start=1):
+            print(f"{index:>3}. {pw}")
+        print(f"{C_DIM}Generated {args.count} passwords (not copied).{C_RESET}")
+    return 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    _, _, _, data = unlock_vault()
+    entries = data.get("entries", {})
+    if not entries:
+        if args.json:
+            print(json.dumps({"entries": 0, "weak": [], "reused": [], "stale": [], "threshold_days": args.days}, indent=2))
+        else:
+            print(f"{C_DIM}Vault is empty. Add entries with: wjd add <service>{C_RESET}")
+        return 0
+
+    weak: list[tuple[str, dict]] = []
+    reused_map: dict[str, list[str]] = {}
+    stale: list[tuple[str, int]] = []
+    for name, entry in entries.items():
+        info = password_strength(entry.get("password", ""))
+        if info["score"] <= 1:
+            weak.append((name, info))
+        pw = entry.get("password", "")
+        if pw:
+            reused_map.setdefault(pw, []).append(name)
+        age = _days_since(entry.get("password_updated_at") or entry.get("updated_at"))
+        if age is not None and age >= args.days:
+            stale.append((name, age))
+    reused = sorted([sorted(group) for group in reused_map.values() if len(group) > 1])
+    weak.sort(key=lambda pair: (pair[1]["score"], pair[0].lower()))
+    stale.sort(key=lambda pair: (-pair[1], pair[0].lower()))
+
+    if args.json:
+        report = {
+            "entries": len(entries),
+            "weak": [
+                {"service": n, "score": i["score"], "label": i["label"], "entropy_bits": i["entropy_bits"]}
+                for n, i in weak
+            ],
+            "reused": reused,
+            "stale": [{"service": n, "days": d} for n, d in stale],
+            "threshold_days": args.days,
+        }
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"{C_BOLD}Password audit{C_RESET}")
+    print(
+        f"  Entries: {len(entries)}   "
+        f"Weak: {C_RED if weak else C_GREEN}{len(weak)}{C_RESET}   "
+        f"Reused groups: {C_RED if reused else C_GREEN}{len(reused)}{C_RESET}   "
+        f"Stale (>{args.days}d): {C_YELLOW if stale else C_GREEN}{len(stale)}{C_RESET}"
+    )
+    issues = False
+    if weak:
+        issues = True
+        print(f"\n{C_YELLOW}Weak passwords:{C_RESET}")
+        for name, info in weak:
+            print(f"  ⚠ {C_BOLD}{name}{C_RESET} — {info['label']} ({info['score']}/4)")
+            if info["suggestions"]:
+                print(f"    {C_DIM}→ {info['suggestions'][0]}{C_RESET}")
+    if reused:
+        issues = True
+        print(f"\n{C_YELLOW}Reused passwords:{C_RESET}")
+        for group in reused:
+            print(f"  ⚠ Shared by: {', '.join(group)}")
+    if stale:
+        issues = True
+        print(f"\n{C_YELLOW}Old passwords:{C_RESET}")
+        for name, age in stale:
+            print(f"  ⚠ {C_BOLD}{name}{C_RESET} — unchanged for {age} days")
+    if not issues:
+        print(f"\n{C_GREEN}✓ No weak, reused, or stale passwords found.{C_RESET}")
+    else:
+        print(f"\n{C_DIM}Rotate with: wjd edit <service> --generate{C_RESET}")
+    return 0
+
+
+def cmd_stats(args: argparse.Namespace) -> int:
+    _, _, _, data = unlock_vault()
+    entries = data.get("entries", {})
+    infos = [password_strength(e.get("password", "")) for e in entries.values()]
+    tags = sorted({t for e in entries.values() for t in e.get("tags", [])})
+    history_count = sum(len(e.get("history", [])) for e in entries.values())
+    avg_entropy = round(sum(i["entropy_bits"] for i in infos) / len(infos), 1) if infos else 0.0
+    distribution = {"Very Weak": 0, "Weak": 0, "Fair": 0, "Strong": 0, "Very Strong": 0}
+    for info in infos:
+        distribution[info["label"]] = distribution.get(info["label"], 0) + 1
+    size = DEFAULT_VAULT_PATH.stat().st_size if vault_exists() else 0
+
+    stats = {
+        "vault_path": str(DEFAULT_VAULT_PATH),
+        "vault_size_bytes": size,
+        "vault_created_at": data.get("created_at", ""),
+        "vault_updated_at": data.get("updated_at", ""),
+        "entries": len(entries),
+        "tags": tags,
+        "history_records": history_count,
+        "average_entropy_bits": avg_entropy,
+        "strength_distribution": distribution,
+    }
+    if args.json:
+        print(json.dumps(stats, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"{C_BOLD}Vault statistics{C_RESET}")
+    print(f"  Vault      : {DEFAULT_VAULT_PATH}")
+    print(f"  Size       : {size / 1024:.1f} KiB ({size} bytes)")
+    print(f"  Created    : {_fmt_time(data.get('created_at'))}")
+    print(f"  Updated    : {_fmt_time(data.get('updated_at'))}")
+    print(f"  Entries    : {len(entries)}")
+    print(f"  Tags       : {len(tags)}{f' ({C_DIM}' + ', '.join(tags) + f'{C_RESET})' if tags else ''}")
+    print(f"  History    : {history_count} old password record(s)")
+    print(f"  Avg entropy: {avg_entropy} bits")
+    print(f"  Strength   : " + "  ".join(
+        f"{label} {count}" for label, count in distribution.items() if count
+    ))
+    return 0
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    mode, secret, salt, data = unlock_vault()
+    entry = data.get("entries", {}).get(args.service)
+    if not isinstance(entry, dict):
+        raise CliError(f"Entry '{args.service}' not found.")
+
+    if args.clear:
+        entry["history"] = []
+        entry["updated_at"] = now_iso()
+        save_unlocked(mode, secret, salt, data)
+        _ok(f"Cleared password history for {C_BOLD}{args.service}{C_RESET}")
+        return 0
+
+    current_info = password_strength(entry.get("password", ""))
+    history = entry.get("history", [])
+    if args.json:
+        payload = {
+            "service": args.service,
+            "current": {
+                "updated_at": entry.get("password_updated_at", ""),
+                "strength": current_info["label"],
+                "score": current_info["score"],
+            },
+            "history": [
+                {
+                    "replaced_at": item.get("replaced_at", ""),
+                    "strength": item.get("strength", ""),
+                    **({"password": item.get("password", "")} if args.show else {}),
+                }
+                for item in history
+            ],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"{C_BOLD}{args.service}{C_RESET} — current password")
+    print(
+        f"  Since {_fmt_time(entry.get('password_updated_at'))}  "
+        f"({_days_since(entry.get('password_updated_at')) or 0}d ago)  "
+        f"Strength: {_strength_badge(current_info)}"
+    )
+    if not history:
+        print(f"{C_DIM}  No password history stored.{C_RESET}")
+        return 0
+    print(f"  {C_DIM}History (oldest → newest):{C_RESET}")
+    for item in history:
+        if args.show:
+            shown = f"{C_BOLD}{item.get('password', '')}{C_RESET}"
+        else:
+            shown = f"{C_DIM}hidden (use --show){C_RESET}"
+        print(
+            f"    • {_fmt_time(item.get('replaced_at'))}  {shown}  "
+            f"{C_DIM}{item.get('strength', '')}{C_RESET}"
+        )
+    return 0
+
+
+def cmd_rename(args: argparse.Namespace) -> int:
+    new_name = args.new.strip()
+    if not new_name:
+        raise CliError("New service name cannot be empty.")
+    if new_name == args.old:
+        raise CliError("Old and new names are the same.")
+    mode, secret, salt, data = unlock_vault()
+    entries = data.get("entries", {})
+    if args.old not in entries:
+        raise CliError(f"Entry '{args.old}' not found.")
+    if new_name in entries:
+        raise CliError(f"Entry '{new_name}' already exists.")
+    entry = entries.pop(args.old)
+    entry["updated_at"] = now_iso()
+    entries[new_name] = entry
+    save_unlocked(mode, secret, salt, data)
+    _ok(f"Renamed {C_BOLD}{args.old}{C_RESET} → {C_BOLD}{new_name}{C_RESET}")
+    return 0
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    if not vault_exists():
+        raise CliError("Vault not found. Run: wjd init")
+    backup_dir = Path(args.dir).expanduser() if args.dir else BACKUP_DIR
+    target = create_backup(backup_dir=backup_dir)
+    _ok(f"Encrypted backup created: {C_DIM}{target}{C_RESET} ({target.stat().st_size} bytes)")
+    return 0
+
+
+def cmd_backups(args: argparse.Namespace) -> int:
+    if not BACKUP_DIR.exists():
+        if args.json:
+            print("[]")
+        else:
+            print(f"{C_DIM}No backups yet.{C_RESET}")
+        return 0
+    files = sorted(
+        (p for p in BACKUP_DIR.glob("*.enc") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime_ns, p.name),
+        reverse=True,
+    )
+    if args.json:
+        print(json.dumps([
+            {
+                "name": p.name,
+                "path": str(p),
+                "size": p.stat().st_size,
+                "modified": datetime.fromtimestamp(p.stat().st_mtime, timezone.utc).isoformat(timespec="seconds"),
+            }
+            for p in files
+        ], indent=2))
+        return 0
+    if not files:
+        print(f"{C_DIM}No backups in {BACKUP_DIR}.{C_RESET}")
+        return 0
+    rows = [
+        [
+            p.name,
+            f"{p.stat().st_size} B",
+            datetime.fromtimestamp(p.stat().st_mtime).strftime("%Y-%m-%d %H:%M"),
+        ]
+        for p in files
+    ]
+    _print_table(["BACKUP", "SIZE", "CREATED"], rows)
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    if str(args.file).lower() == "latest":
+        candidates = sorted(
+            (p for p in BACKUP_DIR.glob("*.enc") if p.is_file()),
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        ) if BACKUP_DIR.exists() else []
+        if not candidates:
+            raise CliError(f"No backups found in {BACKUP_DIR}")
+        source = candidates[0]
+    else:
+        source = Path(args.file).expanduser()
+    if not source.exists() or not source.is_file():
+        raise CliError(f"Backup file not found: {source}")
+    if source.read_bytes()[:4] != MAGIC:
+        raise CliError("Not a wjd vault file.")
+    password = getpass.getpass("Master password for backup: ")
+    try:
+        data = load_vault(password, source)
+    except InvalidTag:
+        raise CliError("Invalid master password for backup file.")
+    except ValueError as exc:
+        raise CliError(f"Backup file is corrupted: {exc}")
+
+    note = ""
+    if vault_exists():
+        try:
+            safety = create_backup()
+            note = f" (previous vault backed up to {safety.name})"
+        except Exception:
+            pass
+    clear_session()
+    save_vault(data, password)
+    count = len(data.get("entries", {}))
+    _ok(f"Restored {count} entries from {source.name}{note}")
+    return 0
+
+
+def cmd_export(args: argparse.Namespace) -> int:
+    if not vault_exists():
+        raise CliError("Vault not found. Run: wjd init")
+    target = export_vault_file(Path(args.file), overwrite=args.force)
+    _ok(f"Encrypted vault exported to {C_DIM}{target}{C_RESET} (mode 0600)")
+    return 0
+
+
+def cmd_import(args: argparse.Namespace) -> int:
+    mode, secret, salt, data = unlock_vault()
+    source = Path(args.file).expanduser()
+    if not source.exists() or not source.is_file():
+        raise CliError(f"Import file not found: {source}")
+    if source.read_bytes()[:4] != MAGIC:
+        raise CliError("Not a wjd vault file.")
+    source_password = getpass.getpass("Master password for source vault: ")
+    try:
+        source_data = load_vault(source_password, source)
+    except InvalidTag:
+        raise CliError("Invalid master password for source vault.")
+    except ValueError as exc:
+        raise CliError(f"Source vault is corrupted: {exc}")
+
+    entries = data.setdefault("entries", {})
+    added = overwritten = skipped = 0
+    for name, entry in source_data.get("entries", {}).items():
+        if name in entries:
+            if args.overwrite:
+                entries[name] = copy.deepcopy(entry)
+                overwritten += 1
+            else:
+                skipped += 1
+        else:
+            entries[name] = copy.deepcopy(entry)
+            added += 1
+    if added or overwritten:
+        save_unlocked(mode, secret, salt, data)
+    _ok(f"Import complete: {added} added, {overwritten} overwritten, {skipped} skipped")
+    return 0
+
+
+def cmd_rekey(_args: argparse.Namespace) -> int:
+    if not vault_exists():
+        raise CliError("Vault not found. Run: wjd init")
+    current = getpass.getpass("Current Master Password: ")
+    try:
+        data = load_vault(current, DEFAULT_VAULT_PATH)
+    except InvalidTag:
+        raise CliError("Invalid current master password.")
+    new_master = _ask_new_master("New Master Password: ")
+    save_vault(data, new_master)
+    clear_session()
+    _ok("Master password changed. Existing session cleared.")
+    print(f"  {C_DIM}Unlock again with: wjd unlock{C_RESET}")
+    return 0
+
+
+def cmd_version(_args: argparse.Namespace) -> int:
+    print(f"{C_BOLD}wjd password{C_RESET} v{__version__}")
+    print(
+        f"  KDF   : Argon2id (t={ARGON2_TIME_COST}, m={ARGON2_MEMORY_COST} KiB, "
+        f"p={ARGON2_PARALLELISM}) + HKDF-SHA256"
+    )
+    print("  Cipher: AES-256-GCM (authenticated encryption)")
+    print(f"  Vault : {DEFAULT_VAULT_PATH}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Parser
+# ---------------------------------------------------------------------------
+
+def _add_get_options(parser: argparse.ArgumentParser, *, show_default: bool = False) -> None:
+    parser.add_argument("service", help="Service/account name")
+    parser.add_argument(
+        "--field",
+        choices=["username", "password", "url", "notes", "tags"],
+        help="Print a single field (script-friendly, no formatting)",
+    )
+    parser.add_argument(
+        "--show", action="store_true", default=show_default,
+        help="Print the password to the terminal instead of copying it",
+    )
+    parser.add_argument(
+        "--copy", action="store_true",
+        help="Also copy to clipboard when using --show",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="wjd",
+        description="wjd password — local zero-knowledge CLI password manager",
+        epilog="Run without a command for the quick reference banner.",
+    )
+    parser.add_argument("--version", action="version", version=f"wjd {__version__}")
+    sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
+
+    p = sub.add_parser("init", help="Create a new encrypted vault")
+    p.set_defaults(func=cmd_init)
+
+    p = sub.add_parser("unlock", help="Unlock a timed session so commands skip the master prompt")
+    p.add_argument(
+        "-t", "--ttl", type=int, default=SESSION_TTL_SECONDS,
+        help=f"Session lifetime in seconds (default: {SESSION_TTL_SECONDS})",
+    )
+    p.set_defaults(func=cmd_unlock)
+
+    p = sub.add_parser("lock", help="Lock and clear the active session")
+    p.set_defaults(func=cmd_lock)
+
+    p = sub.add_parser("status", help="Show vault and session status")
+    p.set_defaults(func=cmd_status)
+
+    p = sub.add_parser("add", help="Add or update a credential entry")
+    p.add_argument("service", help="Service/account name")
+    p.add_argument("-u", "--username", default=None, help="Username or email")
+    p.add_argument("--url", default=None, help="Website URL")
+    p.add_argument("--notes", default=None, help="Free-form notes")
+    _add_tag_options(p)
+    _add_gen_options(p, length_default=24)
+    p.add_argument("--manual", action="store_true", help="Prompt for a password instead of generating")
+    p.add_argument("--keep-password", action="store_true", help="When updating, keep the existing password")
+    p.add_argument("--force", action="store_true", help="Update an existing entry without confirmation")
+    p.add_argument("--no-copy", action="store_true", help="Do not copy the new password to clipboard")
+    p.set_defaults(func=cmd_add)
+
+    p = sub.add_parser("get", help="Show entry details and copy its password")
+    _add_get_options(p)
+    p.set_defaults(func=cmd_get)
+
+    p = sub.add_parser("show", help="Show entry details and print its password")
+    _add_get_options(p, show_default=True)
+    p.set_defaults(func=cmd_get)
+
+    p = sub.add_parser("edit", aliases=["update"], help="Edit metadata or rotate an entry password")
+    p.add_argument("service", help="Service/account name")
+    p.add_argument("-u", "--username", default=None, help="New username")
+    p.add_argument("--url", default=None, help="New URL")
+    p.add_argument("--notes", default=None, help="New notes")
+    _add_tag_options(p)
+    p.add_argument("--clear-tags", action="store_true", help="Remove all tags")
+    p.add_argument("--generate", action="store_true", help="Generate and set a new password")
+    p.add_argument("--manual", action="store_true", help="Prompt for a new password")
+    _add_gen_options(p, length_default=24)
+    p.add_argument("--no-copy", action="store_true", help="Do not copy the new password to clipboard")
+    p.set_defaults(func=cmd_edit)
+
+    p = sub.add_parser("rm", aliases=["remove", "delete"], help="Remove a saved entry")
+    p.add_argument("service", help="Service/account name")
+    p.add_argument("-y", "--yes", action="store_true", help="Skip confirmation")
+    p.set_defaults(func=cmd_rm)
+
+    p = sub.add_parser("list", aliases=["ls"], help="List saved entries with metadata")
+    p.add_argument("--tag", default=None, help="Only entries with this tag")
+    p.add_argument(
+        "--sort", choices=["name", "updated", "created", "strength"], default="name",
+        help="Sort order (default: name)",
+    )
+    p.add_argument("--reverse", action="store_true", help="Reverse sort order")
+    p.add_argument("-v", "--verbose", action="store_true", help="Show URL, created date, and password age")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output (no passwords)")
+    p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("search", help="Search entries by name, username, URL, notes, or tags")
+    p.add_argument("query", help="Search text (case-insensitive)")
+    p.add_argument("-v", "--verbose", action="store_true", help="Show extra columns")
+    p.add_argument("--reverse", action="store_true", help="Reverse sort order")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output (no passwords)")
+    p.set_defaults(func=cmd_search)
+
+    p = sub.add_parser("tags", help="List tags and entry counts")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p.set_defaults(func=cmd_tags)
+
+    p = sub.add_parser("gen", help="Generate strong password(s) and copy to clipboard")
+    p.add_argument("length_pos", nargs="?", type=int, metavar="LENGTH", help="Password length")
+    _add_gen_options(p, length_default=24)
+    p.add_argument("-n", "--count", type=int, default=1, help="Number of passwords (default: 1)")
+    p.add_argument("--no-copy", action="store_true", help="Do not copy to clipboard")
+    p.set_defaults(func=cmd_gen)
+
+    p = sub.add_parser("audit", help="Audit entries for weak, reused, and stale passwords")
+    p.add_argument("--days", type=int, default=90, help="Flag passwords older than N days (default: 90)")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p.set_defaults(func=cmd_audit)
+
+    p = sub.add_parser("stats", help="Show vault statistics and password health summary")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p.set_defaults(func=cmd_stats)
+
+    p = sub.add_parser("history", help="Show, reveal, or clear an entry's password history")
+    p.add_argument("service", help="Service/account name")
+    p.add_argument("--show", action="store_true", help="Reveal old passwords")
+    p.add_argument("--clear", action="store_true", help="Delete stored password history")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p.set_defaults(func=cmd_history)
+
+    p = sub.add_parser("rename", help="Rename a saved entry")
+    p.add_argument("old", help="Current service name")
+    p.add_argument("new", help="New service name")
+    p.set_defaults(func=cmd_rename)
+
+    p = sub.add_parser("backup", help="Create an encrypted timestamped backup")
+    p.add_argument("--dir", default=None, help=f"Backup directory (default: {BACKUP_DIR})")
+    p.set_defaults(func=cmd_backup)
+
+    p = sub.add_parser("backups", help="List encrypted backups")
+    p.add_argument("--json", action="store_true", help="Machine-readable JSON output")
+    p.set_defaults(func=cmd_backups)
+
+    p = sub.add_parser("restore", help="Restore a vault from an encrypted backup")
+    p.add_argument("file", help="Backup file path, or 'latest' for the newest backup")
+    p.set_defaults(func=cmd_restore)
+
+    p = sub.add_parser("export", help="Export an encrypted copy of the vault")
+    p.add_argument("file", help="Destination file path")
+    p.add_argument("--force", action="store_true", help="Overwrite destination if it exists")
+    p.set_defaults(func=cmd_export)
+
+    p = sub.add_parser("import", help="Merge entries from another encrypted vault file")
+    p.add_argument("file", help="Source vault/backup file path")
+    p.add_argument("--overwrite", action="store_true", help="Overwrite existing entries on name conflicts")
+    p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("rekey", help="Change the master password and re-encrypt the vault")
+    p.set_defaults(func=cmd_rekey)
+
+    p = sub.add_parser("version", help="Show version and crypto parameters")
+    p.set_defaults(func=cmd_version)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "cmd", None):
+        print_banner()
+        return 0
+    try:
+        return int(args.func(args) or 0)
+    except CliError as exc:
+        _err(str(exc))
+        return 1
+    except InvalidTag:
+        _err("Invalid master password or vault was tampered with.")
+        return 1
+    except (ValueError, FileNotFoundError, FileExistsError) as exc:
+        _err(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        print(f"\n{C_DIM}Cancelled.{C_RESET}", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
