@@ -27,6 +27,7 @@ from wjd_pass.generator import (
     password_strength,
     strength_bar,
 )
+from wjd_pass.remote import detect_github_profile
 from wjd_pass.storage import (
     BACKUP_DIR,
     DEFAULT_VAULT_PATH,
@@ -46,7 +47,33 @@ from wjd_pass.storage import (
     vault_exists,
 )
 
-_TTY = sys.stdout.isatty()
+def _enable_windows_ansi() -> bool:
+    """Enable ANSI escape processing in Windows consoles (no-op elsewhere)."""
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        enabled = False
+        for handle_id in (-11, -12):  # STD_OUTPUT_HANDLE, STD_ERROR_HANDLE
+            handle = kernel32.GetStdHandle(handle_id)
+            mode = ctypes.c_uint32()
+            if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                if kernel32.SetConsoleMode(handle, mode.value | 0x0004):
+                    enabled = True
+        return enabled
+    except Exception:
+        return False
+
+
+def _color_enabled() -> bool:
+    if not sys.stdout.isatty() or os.environ.get("NO_COLOR"):
+        return False
+    return _enable_windows_ansi()
+
+
+_TTY = _color_enabled()
 
 
 def _c(code: str) -> str:
@@ -56,12 +83,25 @@ def _c(code: str) -> str:
 C_RESET = _c("\033[0m")
 C_BOLD = _c("\033[1m")
 C_DIM = _c("\033[2m")
+C_UNDERLINE = _c("\033[4m")
 C_CYAN = _c("\033[36m")
+C_BLUE = _c("\033[94m")
 C_GREEN = _c("\033[32m")
 C_YELLOW = _c("\033[33m")
 C_RED = _c("\033[31m")
 
 CLIPBOARD_TTL = int(os.environ.get("WJD_CLIPBOARD_TTL", "20") or "20")
+
+
+def _configure_streams() -> None:
+    """Use UTF-8 output so the banner renders on Windows consoles and pipes."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
 
 
 class CliError(Exception):
@@ -168,7 +208,8 @@ def _session_status() -> tuple[str, str]:
 
 def print_banner() -> None:
     status_text, status_color = _session_status()
-    width = 58
+    profile = detect_github_profile()
+    width = 68
     bar = "─" * width
 
     def row(plain: str, colored: str | None = None) -> None:
@@ -176,25 +217,36 @@ def print_banner() -> None:
         pad = max(0, width - 1 - len(plain))
         print(f"{C_CYAN}│{C_RESET} {colored}{C_RESET}{' ' * pad}{C_CYAN}│{C_RESET}")
 
-    print(f"{C_CYAN}┌{bar}┐{C_RESET}")
-    row(f"wjd password  v{__version__}", f"{C_BOLD}wjd password{C_RESET}  {C_DIM}v{__version__}{C_RESET}")
-    row("Argon2id · HKDF-SHA256 · AES-256-GCM", f"{C_DIM}Argon2id · HKDF-SHA256 · AES-256-GCM{C_RESET}")
-    author = "by Abdullah Shaker · github.com/abdullh-alshref"
-    row(author, f"{C_DIM}{author}{C_RESET}")
-    print(f"{C_CYAN}├{bar}┤{C_RESET}")
-    row(f"Status: {status_text}", f"Status: {status_color}{C_BOLD}{status_text}{C_RESET}")
-    print(f"{C_CYAN}├{bar}┤{C_RESET}")
+    def divider() -> None:
+        print(f"{C_CYAN}├{bar}┤{C_RESET}")
+
+    print(f"{C_CYAN}╭{bar}╮{C_RESET}")
+    row(
+        f"wjd password  v{__version__}",
+        f"{C_BOLD}{C_CYAN}wjd password{C_RESET}  {C_GREEN}v{__version__}{C_RESET}",
+    )
+    tagline = "Local zero-knowledge password manager"
+    row(tagline, f"{C_DIM}{tagline}{C_RESET}")
+    row(
+        f"GitHub  {profile}",
+        f"{C_DIM}GitHub{C_RESET}  {C_BLUE}{C_UNDERLINE}{profile}{C_RESET}",
+    )
+    crypto = "Argon2id · HKDF-SHA256 · AES-256-GCM"
+    row(f"Crypto  {crypto}", f"{C_DIM}Crypto{C_RESET}  {crypto}")
+    row(
+        f"Status  {status_text}",
+        f"{C_DIM}Status{C_RESET}  {status_color}{C_BOLD}{status_text}{C_RESET}",
+    )
+    divider()
     commands = [
         ("init", "Create a new encrypted vault"),
         ("unlock", "Unlock a timed session"),
         ("lock", "Lock and clear the session"),
         ("status", "Show vault and session status"),
         ("add", "Add or update a credential"),
-        ("get", "Retrieve and copy a password"),
+        ("get", "Show details and copy a password"),
         ("edit", "Edit metadata or rotate password"),
         ("list", "List saved accounts"),
-        ("search", "Search accounts, URLs, tags"),
-        ("gen", "Generate strong passwords"),
         ("audit", "Check weak, reused, stale passwords"),
         ("backup", "Create an encrypted vault backup"),
         ("rekey", "Change the master password"),
@@ -203,12 +255,15 @@ def print_banner() -> None:
         plain = f"{cmd:<10} {desc}"
         colored = f"{C_BOLD}{cmd:<10}{C_RESET} {C_DIM}{desc}{C_RESET}"
         row(plain, colored)
-    print(f"{C_CYAN}└{bar}┘{C_RESET}")
-    print(
-        f"  {C_DIM}Quick start:{C_RESET} wjd init  {C_DIM}→{C_RESET}  "
-        f"wjd add github -u user  {C_DIM}→{C_RESET}  wjd get github"
+    divider()
+    quick = "Quick start  wjd init → wjd add github -u user → wjd get github"
+    quick_colored = (
+        f"{C_DIM}Quick start{C_RESET}  wjd init {C_DIM}→{C_RESET} "
+        f"wjd add github -u user {C_DIM}→{C_RESET} wjd get github"
     )
-    print(f"  {C_DIM}All commands:{C_RESET} wjd --help")
+    row(quick, quick_colored)
+    row("All commands  wjd --help", f"{C_DIM}All commands{C_RESET}  wjd --help")
+    print(f"{C_CYAN}╰{bar}╯{C_RESET}")
     print()
 
 
@@ -1127,6 +1182,7 @@ def cmd_version(_args: argparse.Namespace) -> int:
     )
     print("  Cipher: AES-256-GCM (authenticated encryption)")
     print(f"  Vault : {DEFAULT_VAULT_PATH}")
+    print(f"  GitHub: {detect_github_profile()}")
     return 0
 
 
@@ -1157,7 +1213,9 @@ def build_parser() -> argparse.ArgumentParser:
         description="wjd password — local zero-knowledge CLI password manager",
         epilog="Run without a command for the quick reference banner.",
     )
-    parser.add_argument("--version", action="version", version=f"wjd {__version__}")
+    parser.add_argument(
+        "--version", action="version", version=f"wjd password v{__version__}"
+    )
     sub = parser.add_subparsers(dest="cmd", metavar="COMMAND")
 
     p = sub.add_parser("init", help="Create a new encrypted vault")
@@ -1297,8 +1355,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    _configure_streams()
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args:
+        print_banner()
+        return 0
+    if raw_args[0] in ("-h", "--help"):
+        print_banner()
+        parser.print_help()
+        return 0
+    args = parser.parse_args(raw_args)
     if not getattr(args, "cmd", None):
         print_banner()
         return 0

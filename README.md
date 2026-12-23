@@ -1,6 +1,6 @@
 # wjd password
 
-A lightweight, zero-knowledge CLI password manager built in Python for Linux/WSL. Everything is encrypted locally; the Git repository contains only source code and documentation.
+A lightweight, zero-knowledge CLI password manager built in Python for Linux, macOS, and Windows. Everything is encrypted locally; the Git repository contains only source code and documentation.
 
 ## Features
 
@@ -12,6 +12,8 @@ A lightweight, zero-knowledge CLI password manager built in Python for Linux/WSL
 - **Timed unlock session:** cache the derived key for a configurable TTL (default 5 minutes) instead of typing the master password every command.
 - **Clipboard safety:** copies secrets to the clipboard and clears them automatically after 20 seconds using a detached helper process.
 - **Script-friendly:** `--json` output on `list`, `search`, `tags`, `audit`, `stats`, `history`, and `backups`, plus `get --field` for single values.
+- **Cross-platform:** native console script on Linux, macOS, and Windows, with platform clipboard support, Windows ANSI color enabling, and UTF-8 console output.
+- **Welcome banner:** shows the tool name, version, live vault status, and the GitHub profile link detected from the repository's git remote on startup and `wjd --help`.
 - **Backward compatible:** vaults created by v0.1 are read transparently and upgraded in memory on the next save.
 
 ## Security Design
@@ -30,14 +32,81 @@ The master password is never stored. If you lose it, the vault cannot be recover
 
 ## Installation
 
+**Prerequisites:** Python 3.10 or newer (with `venv` and `pip`) and Git. macOS and Windows have native clipboard providers via `pyperclip`; on Linux install a clipboard tool (`xclip`, `xsel`, or `wl-clipboard` for Wayland). Without a clipboard tool, `wjd get --show` still prints passwords.
+
+### Linux
+
 ```bash
+# Debian/Ubuntu (optional clipboard tool):
+sudo apt update && sudo apt install -y git python3 python3-venv python3-pip xclip
+# Fedora: sudo dnf install -y git python3 python3-pip xclip
+# Arch:   sudo pacman -S --needed git python python-pip xclip
+# Wayland: use `wl-clipboard` instead of `xclip`
+
+git clone https://github.com/abdullh-alshref/wjd-password.git
+cd wjd-password
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e .
+python -m pip install --upgrade pip
+python -m pip install -e .
+wjd --version
 ```
 
-Dependencies: `cryptography`, `argon2-cffi`, `pyperclip` (clipboard fallback uses `wl-copy`, `xclip`, or `xsel` if installed).
+### macOS
+
+```bash
+# If needed: brew install python git
+git clone https://github.com/abdullh-alshref/wjd-password.git
+cd wjd-password
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e .
+wjd --version
+```
+
+Clipboard support uses the built-in `pbcopy`/`pbpaste` through `pyperclip`; no extra packages are required.
+
+### Windows (PowerShell)
+
+```powershell
+# Install Python 3.10+ from python.org (enable "Add python.exe to PATH"),
+# or: winget install Python.Python.3.12
+
+git clone https://github.com/abdullh-alshref/wjd-password.git
+cd wjd-password
+py -3 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install -e .
+wjd --version
+```
+
+If PowerShell blocks virtualenv activation, allow it for the current session or use `cmd`:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+```bat
+.venv\Scripts\activate.bat
+```
+
+Clipboard support uses the native Windows clipboard through `pyperclip`; no extra tools are required. `wjd` is available whenever the virtual environment is active.
+
+### Optional: install with pipx or run without installing
+
+```bash
+# Isolated global install from a clone (Linux/macOS/Windows with pipx)
+pipx install .
+
+# Or run directly from the source tree without installing
+python -m pip install -r requirements.txt
+python -m wjd_pass
+```
+
+Package dependencies: `cryptography`, `argon2-cffi`, `pyperclip`.
 
 ## Quick Start
 
@@ -52,7 +121,26 @@ wjd audit                                 # check weak, reused, stale passwords
 wjd lock
 ```
 
-Run `wjd` with no arguments for the status banner, or `wjd --help` for all commands.
+Run `wjd` with no arguments or `wjd --help` for the welcome banner and full command list.
+
+## Welcome Banner
+
+The banner appears when running `wjd` without arguments and before `wjd --help`. It shows the tool name and version, the GitHub profile link, and the current vault/session status:
+
+```text
+╭────────────────────────────────────────────────────────────────────╮
+│ wjd password  v0.3.0                                               │
+│ Local zero-knowledge password manager                              │
+│ GitHub  https://github.com/abdullh-alshref                         │
+│ Crypto  Argon2id · HKDF-SHA256 · AES-256-GCM                       │
+│ Status  LOCKED                                                     │
+├────────────────────────────────────────────────────────────────────┤
+│ init       Create a new encrypted vault                            │
+│ ...                                                                │
+╰────────────────────────────────────────────────────────────────────╯
+```
+
+The GitHub profile link is detected at runtime from the repository's `origin` remote (SSH or HTTPS URL, e.g. `git@github.com:owner/repo.git` → `https://github.com/owner`). When installed outside a git checkout, it falls back to the author's profile.
 
 ## Commands
 
@@ -160,6 +248,20 @@ wjd list
 wjd lock
 ```
 
+## Cross-Platform Notes
+
+| Area | Linux | macOS | Windows |
+| :--- | :--- | :--- | :--- |
+| Default data directory | `~/.wjd_pass/` | `~/.wjd_pass/` | `%USERPROFILE%\.wjd_pass\` |
+| Clipboard copy | `wl-copy`, `xclip`, or `xsel` (or `pyperclip`) | built-in `pbcopy`/`pbpaste` via `pyperclip` | native Windows clipboard via `pyperclip` |
+| Activate venv | `source .venv/bin/activate` | `source .venv/bin/activate` | `.\.venv\Scripts\Activate.ps1` |
+| Console script | `wjd` | `wjd` | `wjd` (`wjd.exe`) |
+
+- **Python:** 3.10+ on all platforms; `python -m wjd_pass` works as an alternative to the `wjd` entry point.
+- **Terminal output:** UTF-8 is enforced for stdout/stderr so box-drawing characters render correctly. ANSI colors are enabled automatically on Windows consoles and disabled when output is piped or `NO_COLOR` is set.
+- **Clipboard safety:** copied secrets are cleared after `WJD_CLIPBOARD_TTL` seconds (default 20) by a detached helper process using POSIX session detachment or Windows detached-process flags.
+- **File permissions:** POSIX systems apply `0700` to the data directory and `0600` to vault, session, backup, and export files; Windows files live under the user profile and inherit its ACLs.
+
 ## Environment Variables
 
 | Variable | Default | Purpose |
@@ -169,23 +271,27 @@ wjd lock
 | `WJD_BACKUP_DIR` | `~/.wjd_pass/backups` | Backup/restore directory |
 | `WJD_CLIPBOARD_TTL` | `20` | Seconds before clipboard auto-clear (0 disables) |
 
+On Windows the default paths resolve under `%USERPROFILE%\.wjd_pass\`.
+
 ## Project Structure
 
 ```
 wjd_pass/
-  cli.py        # Argument parser, commands, formatting, banner
+  cli.py        # Argument parser, commands, banner, cross-platform terminal formatting
   crypto.py     # Argon2id + HKDF-SHA256 key derivation, AES-256-GCM vault crypto
   generator.py  # Password/passphrase generation and strength scoring
   storage.py    # Atomic vault persistence, schema normalization, sessions, backups
-  clipboard.py  # Clipboard copy plus detached auto-clear helper
+  clipboard.py  # Cross-platform clipboard copy plus detached auto-clear helper
+  remote.py     # GitHub profile detection from the git origin remote
+  __main__.py   # Enables `python -m wjd_pass`
 tests/
-  test_wjd.py   # Crypto, storage, generator, and end-to-end CLI tests
+  test_wjd.py   # Crypto, storage, generator, remote detection, and end-to-end CLI tests
 ```
 
 ## Development
 
 ```bash
-.venv/bin/python -m unittest discover -s tests -v
+python -m unittest discover -s tests -v
 ```
 
 Vault format v1 (`WJD1`) is unchanged, so existing vaults and backups remain readable.

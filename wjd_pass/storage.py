@@ -109,7 +109,13 @@ def _write_atomic_bytes(data: bytes, path: Path) -> None:
     _ensure_private_dir(path.parent)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp.", dir=str(path.parent))
     try:
-        os.fchmod(fd, 0o600)
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            else:
+                os.chmod(tmp_name, 0o600)
+        except OSError:
+            pass
         with os.fdopen(fd, "wb") as f:
             f.write(data)
             f.flush()

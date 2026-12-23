@@ -5,7 +5,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import stat
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -19,12 +21,17 @@ os.environ["WJD_BACKUP_DIR"] = str(_TMP / "backups")
 
 from cryptography.exceptions import InvalidTag  # noqa: E402
 
-from wjd_pass import cli, storage  # noqa: E402
+from wjd_pass import __version__, clipboard, cli, storage  # noqa: E402
 from wjd_pass.crypto import decrypt_vault, encrypt_vault  # noqa: E402
 from wjd_pass.generator import (  # noqa: E402
     generate_passphrase,
     generate_password,
     password_strength,
+)
+from wjd_pass.remote import (  # noqa: E402
+    DEFAULT_GITHUB_PROFILE,
+    detect_github_profile,
+    parse_github_profile,
 )
 
 MASTER = "Correct-Horse-Battery-Staple-42"
@@ -289,10 +296,31 @@ class CliCoreTests(CliBase):
         self.assertIn("LOCKED", out)
 
     def test_banner_runs_without_command(self) -> None:
-        code, out, _, _ = self.run_cli([])
+        with patch("wjd_pass.cli.detect_github_profile", return_value="https://github.com/octocat"):
+            code, out, _, _ = self.run_cli([])
         self.assertEqual(code, 0)
         self.assertIn("wjd password", out)
+        self.assertIn(f"v{__version__}", out)
+        self.assertIn("https://github.com/octocat", out)
         self.assertIn("LOCKED", out)
+
+    def test_help_prints_banner_then_help(self) -> None:
+        with patch("wjd_pass.cli.detect_github_profile", return_value="https://github.com/octocat"):
+            code, out, _, _ = self.run_cli(["--help"])
+        self.assertEqual(code, 0)
+        self.assertIn("wjd password", out)
+        self.assertIn(f"v{__version__}", out)
+        self.assertIn("https://github.com/octocat", out)
+        self.assertIn("usage: wjd", out)
+        self.assertIn("init", out)
+        self.assertLess(out.index("wjd password"), out.index("usage: wjd"))
+
+    def test_version_command_includes_github(self) -> None:
+        with patch("wjd_pass.cli.detect_github_profile", return_value="https://github.com/octocat"):
+            code, out, _, _ = self.run_cli(["version"])
+        self.assertEqual(code, 0)
+        self.assertIn(f"v{__version__}", out)
+        self.assertIn("https://github.com/octocat", out)
 
 
 class CliEntryManagementTests(CliBase):
@@ -529,6 +557,68 @@ class CliPowerTests(CliBase):
         code, _, err, _ = self.run_cli(["restore", str(bad)], passwords=())
         self.assertEqual(code, 1)
         self.assertIn("Not a wjd vault", err)
+
+
+class ClipboardPlatformTests(unittest.TestCase):
+    def test_platform_copy_commands(self) -> None:
+        with (
+            patch("wjd_pass.clipboard.sys.platform", "darwin"),
+            patch("wjd_pass.clipboard.os.name", "posix"),
+        ):
+            self.assertEqual(clipboard._copy_commands(), [["pbcopy"]])
+        with patch("wjd_pass.clipboard.os.name", "nt"):
+            self.assertEqual(clipboard._copy_commands(), [["clip"]])
+        with (
+            patch("wjd_pass.clipboard.sys.platform", "linux"),
+            patch("wjd_pass.clipboard.os.name", "posix"),
+        ):
+            commands = clipboard._copy_commands()
+        self.assertIn(["wl-copy"], commands)
+        self.assertIn(["xclip", "-selection", "clipboard"], commands)
+        self.assertIn(["xsel", "-b", "-i"], commands)
+
+    def test_zero_ttl_does_not_spawn_clearer(self) -> None:
+        self.assertFalse(clipboard.schedule_clipboard_clear("secret", 0))
+
+
+class RemoteDetectionTests(unittest.TestCase):
+    def test_parse_github_profile(self) -> None:
+        expected = "https://github.com/octocat"
+        for remote in (
+            "git@github.com:octocat/hello-world.git",
+            "git@github.com:octocat/hello-world",
+            "https://github.com/octocat/hello-world.git",
+            "https://github.com/octocat/hello-world",
+            "https://www.github.com/octocat/hello-world.git",
+            "https://user@github.com/octocat/hello-world.git",
+            "ssh://git@github.com/octocat/hello-world.git",
+            "  git@github.com:octocat/hello-world.git\n",
+        ):
+            self.assertEqual(parse_github_profile(remote), expected, remote)
+        for remote in (
+            None,
+            "",
+            "git@gitlab.com:octocat/hello-world.git",
+            "https://example.com/octocat/hello-world.git",
+            "not a url",
+        ):
+            self.assertIsNone(parse_github_profile(remote), remote)
+
+    @unittest.skipUnless(shutil.which("git"), "git is not installed")
+    def test_detect_from_git_remote(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wjd-remote-") as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "remote", "add", "origin",
+                 "git@github.com:octocat/hello-world.git"],
+                check=True,
+            )
+            self.assertEqual(detect_github_profile(repo), "https://github.com/octocat")
+
+    def test_detect_falls_back_without_git_remote(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="wjd-nogit-") as tmp:
+            self.assertEqual(detect_github_profile(Path(tmp)), DEFAULT_GITHUB_PROFILE)
 
 
 if __name__ == "__main__":
