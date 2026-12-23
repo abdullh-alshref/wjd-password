@@ -1,5 +1,4 @@
-import pathlib
-text = """# wjd password
+
 
 A lightweight, zero-knowledge CLI password manager built in Python for WSL/Linux. It keeps all encrypted credentials strictly local on the user'\''s machine while storing only source code and documentation in Git.
 
