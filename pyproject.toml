@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wjd-password"
-version = "0.3.0"
-description = "Cross-platform local zero-knowledge CLI password manager with metadata, history, audit, and backups"
+version = "0.4.0"
+description = "Cross-platform local zero-knowledge CLI password manager with a cross-browser extension, metadata, history, audit, and backups"
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{ name = "Abdullah Shaker" }]
@@ -43,3 +43,6 @@ Author = "https://github.com/abdullh-alshref"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["wjd_pass*"]
+
+[tool.setuptools.package-data]
+wjd_pass = ["browser_extension/*"]

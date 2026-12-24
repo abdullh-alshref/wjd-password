@@ -40,13 +40,20 @@ def derive_key(master_password: str, salt: bytes) -> bytes:
         hash_len=KEY_LEN,
         type=Type.ID,
     )
-    hkdf = HKDF(
-        algorithm=hashes.SHA256(),
-        length=KEY_LEN,
-        salt=None,
-        info=HKDF_INFO,
-    )
-    return hkdf.derive(raw)
+    raw_buffer = bytearray(raw)
+    raw = b""
+    try:
+        hkdf = HKDF(
+            algorithm=hashes.SHA256(),
+            length=KEY_LEN,
+            salt=None,
+            info=HKDF_INFO,
+        )
+        return hkdf.derive(bytes(raw_buffer))
+    finally:
+        # Best-effort zeroization of the intermediate Argon2 output.
+        for index in range(len(raw_buffer)):
+            raw_buffer[index] = 0
 
 
 def encrypt_with_key(plaintext: bytes, key: bytes, salt: bytes) -> bytes:

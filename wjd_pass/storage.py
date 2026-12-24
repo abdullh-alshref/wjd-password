@@ -202,7 +202,12 @@ def create_session(
         "key_b64": base64.b64encode(key).decode("ascii"),
         "salt_b64": base64.b64encode(salt).decode("ascii"),
     }
-    _write_atomic_bytes(json.dumps(payload).encode("utf-8"), session_path)
+    try:
+        _write_atomic_bytes(json.dumps(payload).encode("utf-8"), session_path)
+    finally:
+        payload["key_b64"] = ""
+        payload["salt_b64"] = ""
+        payload.clear()
 
 
 def session_remaining(session_path: Path = DEFAULT_SESSION_PATH) -> int:
@@ -235,6 +240,13 @@ def get_active_session(session_path: Path = DEFAULT_SESSION_PATH) -> tuple[bytes
     except Exception:
         clear_session(session_path)
         return None
+    finally:
+        try:
+            payload["key_b64"] = ""
+            payload["salt_b64"] = ""
+            payload.clear()
+        except Exception:
+            pass
 
 
 def clear_session(session_path: Path = DEFAULT_SESSION_PATH) -> None:

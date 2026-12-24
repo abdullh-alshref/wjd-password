@@ -14,7 +14,14 @@ from pathlib import Path
 from cryptography.exceptions import InvalidTag
 
 from wjd_pass import __version__
+from wjd_pass.bridge import (
+    BROWSERS,
+    install_native_host,
+    status_native_host,
+    uninstall_native_host,
+)
 from wjd_pass.clipboard import copy_to_clipboard, schedule_clipboard_clear
+from wjd_pass.extension_builder import build_extensions
 from wjd_pass.crypto import (
     ARGON2_MEMORY_COST,
     ARGON2_PARALLELISM,
@@ -249,6 +256,7 @@ def print_banner() -> None:
         ("list", "List saved accounts"),
         ("audit", "Check weak, reused, stale passwords"),
         ("backup", "Create an encrypted vault backup"),
+        ("browser", "Install browser extension bridge"),
         ("rekey", "Change the master password"),
     ]
     for cmd, desc in commands:
@@ -302,9 +310,14 @@ def unlock_vault() -> tuple[str, object, bytes | None, dict]:
         master = getpass.getpass("Master Password: ")
         try:
             data = load_vault(master, DEFAULT_VAULT_PATH)
-            return "master", master, None, data
         except InvalidTag:
             _err("Invalid master password or vault was tampered with.")
+            master = ""
+            continue
+        except Exception:
+            master = ""
+            raise
+        return "master", master, None, data
     raise CliError("Authentication failed.")
 
 
@@ -321,11 +334,16 @@ def _ask_new_master(prompt: str = "New Master Password: ") -> str:
     first = getpass.getpass(prompt)
     second = getpass.getpass("Confirm Master Password: ")
     if first != second:
+        first = ""
+        second = ""
         raise CliError("Passwords do not match.")
+    second = ""
     if len(first) < 12:
+        first = ""
         raise CliError("Master password must be at least 12 characters.")
     info = password_strength(first)
     if info["score"] < 2:
+        first = ""
         raise CliError(
             f"Master password is too weak ({info['label']}). "
             "Use a longer mixed password or passphrase."
@@ -486,7 +504,10 @@ def cmd_init(_args: argparse.Namespace) -> int:
             f"Vault already exists at {DEFAULT_VAULT_PATH}. Refusing to overwrite it."
         )
     master = _ask_new_master()
-    save_vault({"entries": {}}, master)
+    try:
+        save_vault({"entries": {}}, master)
+    finally:
+        master = ""
     _ok(f"Vault initialized at {C_DIM}{DEFAULT_VAULT_PATH}{C_RESET}")
     print(f"  {C_DIM}Tip:{C_RESET} run 'wjd backup' after adding your accounts.")
     return 0
@@ -500,6 +521,8 @@ def cmd_unlock(args: argparse.Namespace) -> int:
         create_session(master, ttl_seconds=args.ttl)
     except InvalidTag:
         raise CliError("Invalid master password or vault was tampered with.")
+    finally:
+        master = ""
     mins, secs = divmod(args.ttl, 60)
     expiry = datetime.fromtimestamp(datetime.now().timestamp() + args.ttl).strftime("%H:%M:%S")
     _ok(f"Vault unlocked for {mins}m {secs:02d}s {C_DIM}(until {expiry}){C_RESET}")
@@ -1097,21 +1120,24 @@ def cmd_restore(args: argparse.Namespace) -> int:
         raise CliError("Not a wjd vault file.")
     password = getpass.getpass("Master password for backup: ")
     try:
-        data = load_vault(password, source)
-    except InvalidTag:
-        raise CliError("Invalid master password for backup file.")
-    except ValueError as exc:
-        raise CliError(f"Backup file is corrupted: {exc}")
-
-    note = ""
-    if vault_exists():
         try:
-            safety = create_backup()
-            note = f" (previous vault backed up to {safety.name})"
-        except Exception:
-            pass
-    clear_session()
-    save_vault(data, password)
+            data = load_vault(password, source)
+        except InvalidTag:
+            raise CliError("Invalid master password for backup file.")
+        except ValueError as exc:
+            raise CliError(f"Backup file is corrupted: {exc}")
+
+        note = ""
+        if vault_exists():
+            try:
+                safety = create_backup()
+                note = f" (previous vault backed up to {safety.name})"
+            except Exception:
+                pass
+        clear_session()
+        save_vault(data, password)
+    finally:
+        password = ""
     count = len(data.get("entries", {}))
     _ok(f"Restored {count} entries from {source.name}{note}")
     return 0
@@ -1134,11 +1160,14 @@ def cmd_import(args: argparse.Namespace) -> int:
         raise CliError("Not a wjd vault file.")
     source_password = getpass.getpass("Master password for source vault: ")
     try:
-        source_data = load_vault(source_password, source)
-    except InvalidTag:
-        raise CliError("Invalid master password for source vault.")
-    except ValueError as exc:
-        raise CliError(f"Source vault is corrupted: {exc}")
+        try:
+            source_data = load_vault(source_password, source)
+        except InvalidTag:
+            raise CliError("Invalid master password for source vault.")
+        except ValueError as exc:
+            raise CliError(f"Source vault is corrupted: {exc}")
+    finally:
+        source_password = ""
 
     entries = data.setdefault("entries", {})
     added = overwritten = skipped = 0
@@ -1166,8 +1195,13 @@ def cmd_rekey(_args: argparse.Namespace) -> int:
         data = load_vault(current, DEFAULT_VAULT_PATH)
     except InvalidTag:
         raise CliError("Invalid current master password.")
+    finally:
+        current = ""
     new_master = _ask_new_master("New Master Password: ")
-    save_vault(data, new_master)
+    try:
+        save_vault(data, new_master)
+    finally:
+        new_master = ""
     clear_session()
     _ok("Master password changed. Existing session cleared.")
     print(f"  {C_DIM}Unlock again with: wjd unlock{C_RESET}")
@@ -1183,6 +1217,83 @@ def cmd_version(_args: argparse.Namespace) -> int:
     print("  Cipher: AES-256-GCM (authenticated encryption)")
     print(f"  Vault : {DEFAULT_VAULT_PATH}")
     print(f"  GitHub: {detect_github_profile()}")
+    return 0
+
+
+def _selected_browsers(args: argparse.Namespace) -> list[str] | None:
+    selected: list[str] = []
+    if getattr(args, "select_all", False):
+        selected.append("all")
+    for browser in BROWSERS:
+        if getattr(args, f"flag_{browser}", False):
+            selected.append(browser)
+    for browser in getattr(args, "browsers", None) or []:
+        selected.append(browser)
+    return selected or None
+
+
+def cmd_browser_install(args: argparse.Namespace) -> int:
+    result = install_native_host(browsers=_selected_browsers(args))
+    _ok("Native messaging host installed")
+    print(f"  Host name : {result['name']}")
+    print(f"  Launcher  : {result['launcher']}")
+    print(f"  Chrome/Chromium/Edge/Brave extension ID: {result['extension_id']}")
+    print(f"  Firefox extension ID: {result['firefox_extension_id']}")
+    print(f"  Chrome/Edge/Brave folder: {C_DIM}{result['extension_dirs']['chrome']}{C_RESET}")
+    print(f"  Firefox folder           : {C_DIM}{result['extension_dirs']['firefox']}{C_RESET}")
+    for browser, manifest in result["manifests"].items():
+        print(f"  {browser.capitalize():<9} : {C_DIM}{manifest}{C_RESET}")
+    print(f"\n  {C_BOLD}Next steps:{C_RESET}")
+    print("    Chromium (Chrome/Edge/Brave):")
+    print("      1. Open chrome://extensions (or edge://extensions / brave://extensions)")
+    print("      2. Enable Developer mode and click 'Load unpacked'")
+    print(f"         Select: {C_DIM}{result['extension_dirs']['chrome']}{C_RESET}")
+    print("    Firefox:")
+    print("      1. Open about:debugging#/runtime/this-firefox")
+    print("      2. Click 'Load Temporary Add-on' and select manifest.json in:")
+    print(f"         {C_DIM}{result['extension_dirs']['firefox']}{C_RESET}")
+    print("    Then unlock the vault in a terminal: wjd unlock -t 600")
+    return 0
+
+
+def cmd_browser_status(args: argparse.Namespace) -> int:
+    info = status_native_host(browsers=_selected_browsers(args))
+    print(f"{C_BOLD}Browser bridge{C_RESET}")
+    print(f"  Host name    : {info['name']}")
+    print(f"  Extension ID : {info['extension_id']} (Chrome/Chromium/Edge/Brave)")
+    print(f"  Firefox ID   : {info['firefox_extension_id']}")
+    for kind in ("chrome", "firefox"):
+        extension_dir = Path(info["extension_dirs"][kind])
+        ext_state = "found" if extension_dir.is_dir() else "missing"
+        label = "Chrome/Edge/Brave" if kind == "chrome" else "Firefox"
+        print(f"  {label:<16} : {info['extension_dirs'][kind]} ({ext_state})")
+    launcher_state = "installed" if info["launcher_exists"] else "missing"
+    print(f"  Launcher     : {info['launcher']} ({launcher_state})")
+    for browser, state in info["browsers"].items():
+        label = f"{C_GREEN}installed{C_RESET}" if state["installed"] else f"{C_DIM}not installed{C_RESET}"
+        print(f"  {browser.capitalize():<12} : {label} {C_DIM}{state['manifest']}{C_RESET}")
+    vault_status, color = _session_status()
+    print(f"  Vault        : {color}{vault_status}{C_RESET}")
+    return 0
+
+
+def cmd_browser_build(args: argparse.Namespace) -> int:
+    output = Path(args.output).expanduser()
+    built = build_extensions(output)
+    _ok(f"Browser extensions built in {output}")
+    print(f"  Chrome/Chromium/Edge/Brave: {built['chrome']}")
+    print(f"  Firefox                  : {built['firefox']}")
+    return 0
+
+
+def cmd_browser_uninstall(args: argparse.Namespace) -> int:
+    removed = uninstall_native_host(browsers=_selected_browsers(args))
+    if not removed:
+        print(f"{C_DIM}Nothing to remove.{C_RESET}")
+        return 0
+    _ok(f"Removed {len(removed)} native host file(s)/registry entry(ies).")
+    for item in removed:
+        print(f"  {item}")
     return 0
 
 
@@ -1344,6 +1455,60 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file", help="Source vault/backup file path")
     p.add_argument("--overwrite", action="store_true", help="Overwrite existing entries on name conflicts")
     p.set_defaults(func=cmd_import)
+
+    p = sub.add_parser("browser", aliases=["bridge"], help="Install and manage the local browser extension native host")
+    p.set_defaults(func=lambda _args, parser=p: (parser.print_help() or 0))
+    browser_sub = p.add_subparsers(dest="browser_cmd", metavar="ACTION")
+
+    def add_browser_options(bp: argparse.ArgumentParser, *, action_help: str) -> None:
+        bp.add_argument(
+            "--browser", dest="browsers", action="append",
+            choices=[*BROWSERS, "all"],
+            help=action_help,
+        )
+        bp.add_argument(
+            "--all", dest="select_all", action="store_true",
+            help="Select Chrome, Chromium, Edge, Brave, and Firefox",
+        )
+        for browser in BROWSERS:
+            bp.add_argument(
+                f"--{browser}", dest=f"flag_{browser}", action="store_true",
+                help=f"Select {browser.capitalize()}",
+            )
+
+    bp = browser_sub.add_parser("install", help="Install the native messaging host and browser manifests")
+    add_browser_options(
+        bp,
+        action_help=(
+            "Browser to configure (repeatable; use 'all' for all browsers; "
+            "default: auto-detect)"
+        ),
+    )
+    bp.set_defaults(func=cmd_browser_install)
+
+    bp = browser_sub.add_parser("status", help="Show browser bridge installation and vault session status")
+    add_browser_options(
+        bp,
+        action_help="Restrict status to selected browser(s) (default: all)",
+    )
+    bp.set_defaults(func=cmd_browser_status)
+
+    bp = browser_sub.add_parser("uninstall", help="Remove the native messaging host and browser manifests")
+    add_browser_options(
+        bp,
+        action_help="Browser to remove (repeatable; default: all)",
+    )
+    bp.set_defaults(func=cmd_browser_uninstall)
+
+    bp = browser_sub.add_parser(
+        "build",
+        help="Build separate dist/chrome and dist/firefox extension folders",
+    )
+    bp.add_argument(
+        "--output", default="dist", metavar="DIR",
+        help="Output directory (default: dist)",
+    )
+    bp.set_defaults(func=cmd_browser_build)
 
     p = sub.add_parser("rekey", help="Change the master password and re-encrypt the vault")
     p.set_defaults(func=cmd_rekey)
