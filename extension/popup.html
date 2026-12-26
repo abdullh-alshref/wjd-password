@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wjd password</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="app">
+    <header class="top">
+      <div class="brand">
+        <h1><span class="diamond">◆</span> wjd password</h1>
+        <p class="sub">Local zero-knowledge vault</p>
+      </div>
+      <button id="refresh" class="ghost" type="button" title="Refresh vault status">Refresh</button>
+    </header>
+
+    <div id="status" class="pill checking" role="status" aria-live="polite">Checking vault…</div>
+
+    <section id="help-card" class="card hidden" aria-live="polite">
+      <p id="help-title" class="card-title"></p>
+      <p id="help-text" class="card-text"></p>
+      <code id="help-code"></code>
+    </section>
+
+    <section id="entries-section" class="hidden">
+      <div class="section-head">
+        <h2 id="match-title">Matches</h2>
+        <span id="match-count" class="count"></span>
+      </div>
+      <ul id="matches" class="entries"></ul>
+      <p id="no-matches" class="empty hidden">No saved entries match this site.</p>
+      <div id="others-wrap" class="others hidden">
+        <h2 id="others-title">Other entries</h2>
+        <ul id="others" class="entries"></ul>
+      </div>
+    </section>
+
+    <p id="message" class="message hidden" role="status" aria-live="polite"></p>
+
+    <footer class="footer">Native messaging · secrets never stored in the browser</footer>
+  </main>
+  <script src="compat.js" defer></script>
+  <script src="popup.js" defer></script>
+</body>
+</html>

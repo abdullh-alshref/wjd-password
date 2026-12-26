@@ -1,10 +1,41 @@
+# Rust build artifacts
+target/
+
+# Local vaults, sessions, backups, exports, and secrets must never be committed
+vault*
+session*
+backup*
 *.enc
 *.vault
+*.bak
+.env
+.env.*
+
+# Private keys and certificates
+*.key
+*.pem
+*.p12
+*.pfx
+*.ppk
+*.gpg
+*.asc
+id_rsa*
+id_ed25519*
+id_ecdsa*
+id_dsa*
+keys/
+.ssh/
+
+# Old Python artifacts (kept ignored during transition)
+.venv/
 __pycache__/
 *.py[cod]
-.env
-.venv/
 build/
 dist/
 *.egg-info/
 .pytest_cache/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp

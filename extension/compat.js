@@ -1,9 +1,8 @@
 (function (root) {
   "use strict";
 
-  // Chromium exposes the callback-based `chrome` namespace; Firefox exposes the
-  // promise-based `browser` namespace.  This tiny adapter lets the same code run
-  // in Chrome, Chromium, Edge, Brave, and Firefox without any polyfill download.
+  // Chromium exposes callback-based `chrome.*`; Firefox exposes promise-based
+  // `browser.*`. This adapter lets the same extension code run on both.
   const isFirefox = typeof browser !== "undefined" && browser && browser.runtime;
   const api = isFirefox
     ? browser
@@ -79,6 +78,10 @@
       const current = requireApi();
       return call(current.tabs.query, current.tabs, [query]);
     },
+    getTab(tabId) {
+      const current = requireApi();
+      return call(current.tabs.get, current.tabs, [tabId]);
+    },
     sendTabMessage(tabId, message) {
       const current = requireApi();
       return call(current.tabs.sendMessage, current.tabs, [tabId, message]);
@@ -86,10 +89,6 @@
     executeScript(details) {
       const current = requireApi();
       return call(current.scripting.executeScript, current.scripting, [details]);
-    },
-    createTab(details) {
-      const current = requireApi();
-      return call(current.tabs.create, current.tabs, [details]);
     }
   };
 
