@@ -7,6 +7,55 @@ use std::path::{Path, PathBuf};
 
 use rand_core::{OsRng, RngCore};
 
+/// Enable ANSI escape processing on Windows console handles. Returns `false`
+/// when Virtual Terminal processing is unavailable (for example, legacy
+/// consoles) so callers can fall back to plain text instead of printing raw
+/// escape sequences such as `←[36m`.
+#[cfg(windows)]
+pub fn enable_virtual_terminal() -> bool {
+    use std::ffi::c_void;
+
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // (DWORD)-11
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // (DWORD)-12
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(std_handle: u32) -> *mut c_void;
+        fn GetConsoleMode(console_handle: *mut c_void, mode: *mut u32) -> i32;
+        fn SetConsoleMode(console_handle: *mut c_void, mode: u32) -> i32;
+    }
+
+    // SAFETY: These Win32 console APIs only inspect/modify the current
+    // process's standard handles; pointers come from stack locals that
+    // outlive the calls, and null/invalid handles are skipped.
+    unsafe {
+        for std_handle in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            let handle = GetStdHandle(std_handle);
+            if handle.is_null() || handle as isize == -1 {
+                continue;
+            }
+            let mut mode: u32 = 0;
+            if GetConsoleMode(handle, &mut mode) == 0 {
+                // Not a console (pipe/file/redirect); no styling is needed.
+                continue;
+            }
+            if mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING != 0 {
+                continue;
+            }
+            if SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(not(windows))]
+pub fn enable_virtual_terminal() -> bool {
+    true
+}
+
 /// Resolve the current user's home directory using environment variables.
 pub fn home_dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {

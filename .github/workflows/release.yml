@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (for example v0.5.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+          - os: macos-15
+            target: aarch64-apple-darwin
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build optimized release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package release binary (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          tar -czf "dist/wjd-${{ matrix.target }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" wjd
+
+      - name: Package release binary (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+          Compress-Archive `
+            -Path "target/${{ matrix.target }}/release/wjd.exe" `
+            -DestinationPath "dist/wjd-${{ matrix.target }}.zip" `
+            -CompressionLevel Optimal
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wjd-${{ matrix.target }}
+          path: dist/wjd-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  extensions:
+    name: Package browser extensions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Chromium and Firefox extension folders
+        run: |
+          set -euo pipefail
+          cargo run --release --locked -- browser build --output dist/extensions
+          mkdir -p dist
+          (cd dist/extensions/chrome && zip -qr ../../wjd-extension-chromium.zip .)
+          (cd dist/extensions/firefox && zip -qr ../../wjd-extension-firefox.zip .)
+          unzip -l dist/wjd-extension-chromium.zip
+          unzip -l dist/wjd-extension-firefox.zip
+
+      - name: Upload browser extension artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wjd-extensions
+          path: dist/wjd-extension-*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - build
+      - extensions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Collect assets and generate SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          find artifacts -type f \( -name 'wjd-*.tar.gz' -o -name 'wjd-*.zip' \) -exec cp {} dist/ \;
+          for asset in \
+            wjd-x86_64-unknown-linux-gnu.tar.gz \
+            wjd-x86_64-pc-windows-msvc.zip \
+            wjd-x86_64-apple-darwin.tar.gz \
+            wjd-aarch64-apple-darwin.tar.gz \
+            wjd-extension-chromium.zip \
+            wjd-extension-firefox.zip; do
+            if [ ! -f "dist/$asset" ]; then
+              echo "Missing release asset: $asset" >&2
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            sha256sum wjd-*.tar.gz wjd-*.zip > checksums.txt
+          )
+          cat dist/checksums.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: dist/*

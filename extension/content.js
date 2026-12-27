@@ -174,16 +174,6 @@
     };
   }
 
-  function clearClipboardBestEffort() {
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-        navigator.clipboard.writeText("").catch(() => {});
-      }
-    } catch (error) {
-      // Clipboard clearing is best-effort.
-    }
-  }
-
   if (api && api.runtime && api.runtime.onMessage) {
     api.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!message || typeof message !== "object") {
@@ -218,14 +208,20 @@
           });
           return false;
         }
-        const result = autofill(username, password);
-        password = "";
+        let result;
+        try {
+          result = autofill(username, password);
+        } catch (error) {
+          result = {
+            ok: false,
+            code: "autofill_failed",
+            message: "Could not fill the login form on this page."
+          };
+        } finally {
+          password = "";
+          message.password = "";
+        }
         sendResponse(result);
-        return false;
-      }
-      if (message.type === "wjdClearClipboard") {
-        clearClipboardBestEffort();
-        sendResponse({ ok: true });
         return false;
       }
       return false;

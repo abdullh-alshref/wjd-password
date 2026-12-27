@@ -132,6 +132,14 @@ function clearList(list) {
   }
 }
 
+async function sha256Hex(text) {
+  const encoded = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", encoded);
+  return Array.from(new Uint8Array(digest), (byte) =>
+    byte.toString(16).padStart(2, "0")
+  ).join("");
+}
+
 function makeButton(label, className, onClick) {
   const button = document.createElement("button");
   button.type = "button";
@@ -145,6 +153,7 @@ async function copyFromVault(service, field, button) {
   const original = button.textContent;
   button.disabled = true;
   button.textContent = "Copying…";
+  let value = "";
   try {
     const response = await sendBackground({ type: "wjdGet", service });
     if (!response || !response.ok) {
@@ -152,7 +161,6 @@ async function copyFromVault(service, field, button) {
       return;
     }
     const entry = response.entry && typeof response.entry === "object" ? response.entry : {};
-    let value = "";
     if (field === "password") {
       value = typeof entry.password === "string" ? entry.password : "";
     } else {
@@ -166,6 +174,14 @@ async function copyFromVault(service, field, button) {
       );
       return;
     }
+    let digest = "";
+    if (field === "password") {
+      try {
+        digest = await sha256Hex(value);
+      } catch (error) {
+        digest = "";
+      }
+    }
     try {
       await navigator.clipboard.writeText(value);
     } catch (error) {
@@ -174,12 +190,21 @@ async function copyFromVault(service, field, button) {
     }
     value = "";
     if (field === "password") {
-      sendBackground({ type: "wjdScheduleClipboardClear", delayMs: CLIPBOARD_CLEAR_MS });
-      showMessage("Password copied · clipboard clears in 20s", "ok");
+      const scheduled = await sendBackground({
+        type: "wjdScheduleClipboardClear",
+        digest,
+        delayMs: CLIPBOARD_CLEAR_MS
+      });
+      if (scheduled && scheduled.ok) {
+        showMessage("Password copied · clipboard clears in 20s", "ok");
+      } else {
+        showMessage("Password copied · clipboard auto-clear unavailable", "warn");
+      }
     } else {
       showMessage("Username copied", "ok");
     }
   } finally {
+    value = "";
     button.disabled = false;
     button.textContent = original;
   }

@@ -23,6 +23,7 @@ use std::sync::LazyLock;
 use serde_json::{json, Value};
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::clipboard;
 use crate::crypto::{self, CryptoError};
 use crate::error::Error;
 use crate::extension_assets::{chromium_extension_id, FIREFOX_EXTENSION_ID, NATIVE_HOST_NAME};
@@ -33,6 +34,7 @@ pub const MAX_SERVICE_LEN: usize = 256;
 pub const MAX_USERNAME_LEN: usize = 1024;
 pub const MAX_PASSWORD_LEN: usize = 4096;
 pub const MAX_URL_LEN: usize = 2048;
+pub const MAX_CLIPBOARD_CLEAR_SECS: u64 = 120;
 
 static CHROMIUM_ORIGIN: LazyLock<String> =
     LazyLock::new(|| format!("chrome-extension://{}", chromium_extension_id()));
@@ -149,7 +151,7 @@ fn wipe_secrets(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
-                if key == "password" {
+                if key == "password" || key == "digest" {
                     if let Value::String(secret) = item {
                         secret.zeroize();
                     }
@@ -515,6 +517,12 @@ fn save_entry(payload: &Value, paths: &DataPaths) -> HostResult<Value> {
     if service.is_empty() {
         service = service_from_url(&url)?;
     }
+    if service.chars().count() > MAX_SERVICE_LEN {
+        return Err(HostError::new(
+            "invalid_request",
+            "Service name is too long.",
+        ));
+    }
     if has_control_chars(&service) {
         return Err(HostError::new(
             "invalid_request",
@@ -586,6 +594,45 @@ fn save_entry(payload: &Value, paths: &DataPaths) -> HostResult<Value> {
     Ok(json!({"ok": true, "action": action, "service": service}))
 }
 
+fn schedule_clipboard_clear_request(payload: &Value) -> HostResult<Value> {
+    let raw_digest = Zeroizing::new(string_field(payload, "digest", "", 64, true)?);
+    let digest = Zeroizing::new(
+        clipboard::normalize_digest_hex(raw_digest.as_str()).ok_or_else(|| {
+            HostError::new(
+                "invalid_request",
+                "Digest must be a 64-character SHA-256 hex string.",
+            )
+        })?,
+    );
+    let delay_secs = match payload.get("delay_secs") {
+        Some(value) => value.as_u64().ok_or_else(|| {
+            HostError::new(
+                "invalid_request",
+                "Field 'delay_secs' must be a non-negative integer.",
+            )
+        })?,
+        None => {
+            return Err(HostError::new(
+                "invalid_request",
+                "Field 'delay_secs' is required.",
+            ))
+        }
+    };
+    if delay_secs == 0 || delay_secs > MAX_CLIPBOARD_CLEAR_SECS {
+        return Err(HostError::new(
+            "invalid_request",
+            format!("Field 'delay_secs' must be between 1 and {MAX_CLIPBOARD_CLEAR_SECS}."),
+        ));
+    }
+    clipboard::schedule_clipboard_clear_digest(&digest, delay_secs)
+        .map_err(|_| HostError::new("clipboard_error", "Could not schedule clipboard clear."))?;
+    Ok(json!({
+        "ok": true,
+        "scheduled": true,
+        "delay_secs": delay_secs,
+    }))
+}
+
 /// Handle one decoded native messaging request. Never panics on malformed
 /// input and never leaks secrets in error messages.
 pub fn handle_request(request: &Value, paths: &DataPaths) -> Value {
@@ -600,6 +647,7 @@ pub fn handle_request(request: &Value, paths: &DataPaths) -> Value {
         "list" => list_entries(paths),
         "get" => get_entry(request, paths),
         "save" => save_entry(request, paths),
+        "schedule_clipboard_clear" => schedule_clipboard_clear_request(request),
         _ => Err(HostError::new("invalid_request", "Unknown command.")),
     };
     match result {
@@ -995,8 +1043,49 @@ mod tests {
             );
             assert_eq!(response["code"], "invalid_request", "url {bad_url:?}");
         }
+        let over_host = format!("{}.example", "a".repeat(MAX_SERVICE_LEN - 7));
+        let over_derived = handle_request(
+            &json!({
+                "cmd": "save",
+                "username": "u",
+                "password": "p",
+                "url": format!("https://{over_host}")
+            }),
+            &paths,
+        );
+        assert_eq!(over_derived["code"], "invalid_request");
+        let max_host = format!("{}.example", "a".repeat(MAX_SERVICE_LEN - 8));
+        assert_eq!(max_host.chars().count(), MAX_SERVICE_LEN);
+        let max_derived = handle_request(
+            &json!({
+                "cmd": "save",
+                "username": "u",
+                "password": "p",
+                "url": format!("https://{max_host}")
+            }),
+            &paths,
+        );
+        assert_eq!(max_derived["ok"], true);
+        assert_eq!(max_derived["service"], max_host);
         let missing_entry = handle_request(&json!({"cmd": "get", "service": "absent"}), &paths);
         assert_eq!(missing_entry["code"], "not_found");
+
+        let digest = clipboard::sha256_hex("secret");
+        for bad_request in [
+            json!({"cmd": "schedule_clipboard_clear"}),
+            json!({"cmd": "schedule_clipboard_clear", "digest": "bad", "delay_secs": 20}),
+            json!({"cmd": "schedule_clipboard_clear", "delay_secs": 20}),
+            json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str(), "delay_secs": 0}),
+            json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str(), "delay_secs": MAX_CLIPBOARD_CLEAR_SECS + 1}),
+            json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str(), "delay_secs": "20"}),
+            json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str()}),
+        ] {
+            let response = handle_request(&bad_request, &paths);
+            assert_eq!(
+                response["code"], "invalid_request",
+                "request {bad_request:?}"
+            );
+        }
     }
 
     #[test]
@@ -1051,9 +1140,14 @@ mod tests {
 
     #[test]
     fn secrets_in_requests_and_responses_are_wiped() {
-        let mut request = json!({"cmd": "save", "password": "very-secret-value"});
+        let mut request = json!({
+            "cmd": "save",
+            "password": "very-secret-value",
+            "digest": "f".repeat(64)
+        });
         wipe_secrets(&mut request);
         assert_eq!(request["password"], "");
+        assert_eq!(request["digest"], "");
         let mut response =
             json!({"ok": true, "entry": {"password": "secret-two", "username": "u"}});
         wipe_secrets(&mut response);

@@ -150,17 +150,10 @@ fn parse_json(stdout: &str) -> Value {
     serde_json::from_str(stdout.trim()).expect("stdout should be valid JSON")
 }
 
+#[cfg(unix)]
 fn mode(path: &Path) -> u32 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::metadata(path).unwrap().permissions().mode() & 0o777
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-        0
-    }
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
 fn assert_private_file(path: &Path) {
@@ -731,6 +724,22 @@ fn native_host_protocol_and_origin_validation() {
         json!({"cmd": "get", "service": "x".repeat(257)}),
         json!({"cmd": "save", "username": "bob", "password": "p", "url": "ftp://example.com"}),
         json!({"cmd": "unknown"}),
+        json!({
+            "cmd": "save",
+            "username": "bob",
+            "password": "p",
+            "url": format!("https://{}.example", "a".repeat(256))
+        }),
+        json!({
+            "cmd": "schedule_clipboard_clear",
+            "digest": "not-a-sha256-digest",
+            "delay_secs": 20
+        }),
+        json!({
+            "cmd": "schedule_clipboard_clear",
+            "digest": "a".repeat(64),
+            "delay_secs": 0
+        }),
     ];
     let responses = run_host_requests(&sb, &["--parent-window=99".to_string()], &requests);
     assert_eq!(responses[0]["ok"], true);
@@ -767,6 +776,9 @@ fn native_host_protocol_and_origin_validation() {
     assert_eq!(responses[9]["code"], "invalid_request");
     assert_eq!(responses[10]["code"], "invalid_request");
     assert_eq!(responses[11]["code"], "invalid_request");
+    assert_eq!(responses[12]["code"], "invalid_request");
+    assert_eq!(responses[13]["code"], "invalid_request");
+    assert_eq!(responses[14]["code"], "invalid_request");
 
     // History and vault update persisted through the encrypted store.
     let paths = DataPaths::with_base(sb.wjd_home());
@@ -942,27 +954,23 @@ fn browser_build_install_status_uninstall() {
     assert!(chrome["key"].is_string());
     assert!(chrome.get("browser_specific_settings").is_none());
     assert_eq!(chrome["nativeMessaging"], Value::Null);
-    let permissions = chrome["permissions"].as_array().unwrap();
-    for permission in [
-        "nativeMessaging",
-        "activeTab",
-        "scripting",
-        "clipboardWrite",
-    ] {
-        assert!(
-            permissions.iter().any(|item| item == permission),
-            "missing permission {permission}"
-        );
-    }
-    let hosts: Vec<&str> = chrome["host_permissions"]
+    let permissions: Vec<&str> = chrome["permissions"]
         .as_array()
         .unwrap()
         .iter()
         .map(|value| value.as_str().unwrap())
         .collect();
-    assert!(hosts
-        .iter()
-        .all(|pattern| pattern.starts_with("http://") || pattern.starts_with("https://")));
+    assert_eq!(
+        permissions,
+        [
+            "nativeMessaging",
+            "activeTab",
+            "scripting",
+            "clipboardWrite"
+        ]
+    );
+    assert!(chrome.get("host_permissions").is_none());
+    assert!(chrome.get("content_scripts").is_none());
     let csp = chrome["content_security_policy"]["extension_pages"]
         .as_str()
         .unwrap();
@@ -982,6 +990,9 @@ fn browser_build_install_status_uninstall() {
         FIREFOX_EXTENSION_ID
     );
     assert!(firefox["browser_specific_settings"]["gecko"]["strict_min_version"].is_string());
+    assert_eq!(firefox["permissions"], chrome["permissions"]);
+    assert!(firefox.get("host_permissions").is_none());
+    assert!(firefox.get("content_scripts").is_none());
 
     // Embedded source avoids storage/network APIs and inline HTML injection.
     for dir in [&chrome_dir, &firefox_dir] {
@@ -1002,6 +1013,18 @@ fn browser_build_install_status_uninstall() {
                 "extension source must not use {forbidden}"
             );
         }
+        let background = fs::read_to_string(dir.join("background.js")).unwrap();
+        let content = fs::read_to_string(dir.join("content.js")).unwrap();
+        let popup = fs::read_to_string(dir.join("popup.js")).unwrap();
+        assert!(background.contains("cmd: \"schedule_clipboard_clear\""));
+        assert!(!background.contains("setTimeout"));
+        assert!(!background.contains("wjdClearClipboard"));
+        assert!(popup.contains("crypto.subtle.digest(\"SHA-256\""));
+        assert!(popup.contains("type: \"wjdScheduleClipboardClear\""));
+        assert!(content.contains("result = autofill(username, password);"));
+        assert!(content.contains("} finally {"));
+        assert!(!content.contains("wjdClearClipboard"));
+        assert!(!content.contains("navigator.clipboard"));
     }
 
     // --- install for all browsers ---------------------------------------

@@ -1,0 +1,24 @@
+# wjd-password task checklist
+
+## Phase 1 — Ultra-Fast One-Command Installation (CLI + Extension)
+
+- [x] Create `.github/workflows/release.yml` (tags `v*` + `workflow_dispatch`) building Linux x86_64, Windows x86_64, macOS x86_64/arm64 with optimized release profile
+- [x] Package CLI archives (`.tar.gz` / `.zip`), extension archives (`wjd-extension-chromium.zip`, `wjd-extension-firefox.zip`), and SHA-256 `checksums.txt` into GitHub Releases
+- [x] Update `Cargo.toml` release profile (`opt-level = 3`, `lto = true`, `strip = true`)
+- [x] Rewrite `install.sh` (download latest release, mandatory SHA-256 gate, install binary + extension, idempotent user PATH, auto `wjd browser install`, `CARGO_TARGET_DIR`-aware `--from-source` fallback)
+- [x] Rewrite `install.ps1` (download latest release, mandatory SHA-256 gate, install binary + extension, idempotent user PATH, auto `wjd browser install`, `CARGO_TARGET_DIR`-aware `--from-source` fallback)
+- [x] Add `uninstall.sh` (clean removal, vault untouched unless `--purge-vault`)
+- [x] Add `uninstall.ps1` (clean removal, vault untouched unless `--purge-vault`)
+- [x] Enable Windows Virtual Terminal processing in Rust startup with `NO_COLOR` fallback (no raw ANSI escapes)
+- [x] Overhaul `README.md` (1-command install at top, 3-step browser extension guide, Security & Integrity note, developer/source build under `<details>` at bottom)
+- [x] Verify: `bash -n install.sh`, YAML syntax, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`
+- [x] Report Phase 1 results and STOP without committing/pushing or starting Phase 2
+
+## Phase 2 — Full Security Audit (CLI + Browser Extension)
+
+- [x] Audit CLI & crypto (`src/`)
+- [x] Audit storage, sessions & clipboard
+- [x] Audit browser extension & native messaging (`extension/` + `native_host.rs`)
+- [x] Audit installers & dependencies
+- [x] Fix findings and re-run verification
+- [x] Commit, push to `origin main`, report commit hash and release tag command

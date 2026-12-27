@@ -39,6 +39,71 @@
 
 ---
 
+## **Install in 1 Command (No Rust Required)**
+
+No Rust, Cargo, Python, build tools, Administrator/sudo prompts, or manual PATH edits. The installer auto-detects your OS and architecture, downloads the latest release binary and browser extension packages, and **verifies every SHA-256 checksum before extracting or installing anything**.
+
+### Windows (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/install.ps1 | iex"
+```
+
+Installs `wjd.exe` to `%LOCALAPPDATA%\wjd-password\bin\wjd.exe` and the browser extension to `%LOCALAPPDATA%\wjd-password\extension\{chrome,firefox}`. Adds only the per-user PATH entry in `HKCU\Environment` and registers the native messaging host automatically. No Administrator rights are needed.
+
+### Linux / macOS
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/install.sh | sh
+```
+
+Installs `wjd` to `~/.local/bin/wjd` and the browser extension to `~/.local/share/wjd-password/extension/{chrome,firefox}`. Updates your shell startup file with an idempotent PATH block and registers the native messaging host automatically. Never uses `sudo`.
+
+Open a new terminal / PowerShell window afterward and run `wjd --version` to confirm.
+
+---
+
+## Connect Browser Extension (3 Steps)
+
+The installer already places the extension folders and registers the native bridge. If you move the binary or want to refresh manifests, rerun `wjd browser install`.
+
+1. **Create and unlock your vault.**
+
+   ```sh
+   wjd init
+   wjd add github --gen
+   wjd unlock --ttl 10
+   ```
+
+2. **Register the local browser bridge.**
+
+   ```sh
+   wjd browser install
+   ```
+
+   This writes/refreshes the native messaging manifests for Chrome, Chromium, Edge, Brave, and Firefox using the current `wjd` binary path. It never asks for or stores your master password.
+
+3. **Load the unpacked extension in your browser(s).**
+   - **Chromium (Chrome, Chromium, Edge, Brave):** open `chrome://extensions` (Edge: `edge://extensions`, Brave: `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select:
+     - Linux/macOS: `~/.local/share/wjd-password/extension/chrome`
+     - Windows: `%LOCALAPPDATA%\wjd-password\extension\chrome`
+     - Confirm the extension ID is `ndnoafheckiaomaloghjfafjaaaefjjj`.
+   - **Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on…**, and select:
+     - Linux/macOS: `~/.local/share/wjd-password/extension/firefox/manifest.json`
+     - Windows: `%LOCALAPPDATA%\wjd-password\extension\firefox\manifest.json`
+
+Open the extension popup and click **Refresh**; it shows live vault status and matches saved logins to the current site's origin. Autofill happens only after an explicit click on a matching origin.
+
+---
+
+## Security & Integrity
+
+- **SHA-256 integrity gate:** `install.sh` and `install.ps1` download the release's `checksums.txt` and verify the SHA-256 digest of the CLI archive and both extension packages before extracting or installing. Any missing entry, malformed digest, or mismatch aborts immediately.
+- **Zero telemetry:** `wjd`, the native messaging host, and the extension send no analytics, crash reports, or usage data and make no background network calls. Network access is used only by the installers to fetch release files (and by Cargo for source builds).
+- **Clean uninstall:** `uninstall.sh` / `uninstall.ps1` remove the binary, installed extension, generated extension builds, native messaging manifests/registry entries, and PATH entry. Your encrypted vault, session, and backups are kept unless you explicitly pass `--purge-vault` (PowerShell also accepts `-PurgeVault`).
+
+---
+
 ## Why wjd password?
 
 - **One fast native binary.** The CLI, vault engine, password generator, extension builder, and browser native messaging host all live in `wjd`.
@@ -49,61 +114,11 @@
 - **Useful vault features.** Password/passphrase generation, tags, notes, URL metadata, password history (last 5), strength scoring, weak/reused/stale audit, encrypted timestamped backups, legacy vault migration, and atomic rekey with rollback verification.
 - **Browser extension for real use.** A shared Manifest V3 codebase builds separate Chromium (Chrome, Chromium, Edge, Brave) and Firefox variants. The popup shows live vault status, matches entries to the current tab's origin (scheme, host ignoring a leading `www.`, and non-default port), copies with auto-clear, and performs autofill only after an explicit click. The extension uses no browser storage and no network APIs.
 - **Hardened local bridge.** The native host validates the calling extension origin/ID independently of the browser manifest, enforces a 1 MiB frame limit, validates every field, and never prompts for or stores the master password.
+- **Windows console safe.** `wjd` enables Windows Virtual Terminal processing in Rust at startup and falls back to plain text when unavailable or when `NO_COLOR` is set, so raw `←[36m` escape codes are never printed.
 
 ---
 
-## Installation
-
-### Quick install
-
-Clone the repository, then run the installer for your platform:
-
-```sh
-git clone https://github.com/abdullh-alshref/wjd-password.git
-cd wjd-password
-```
-
-| Platform | Command | Installed binary | Administrator rights? |
-| --- | --- | --- | --- |
-| Linux / macOS | `./install.sh` | `~/.local/bin/wjd` | No — never uses `sudo` |
-| Windows | `powershell -ExecutionPolicy Bypass -File .\install.ps1` | `%LOCALAPPDATA%\wjd-password\bin\wjd.exe` | No — writes only to your user account |
-
-After installation, open a new terminal (or PowerShell window) and run `wjd --version` to confirm it is on your PATH.
-
-### Requirements
-
-- Rust 1.80 or newer with Cargo (install from [rustup.rs](https://rustup.rs)).
-- Linux, macOS, or Windows.
-- On Linux, clipboard support uses the system clipboard backend (`arboard`); a headless machine may report the clipboard as unavailable and `wjd doctor` treats that as a warning, not a failure.
-
-### Linux / macOS — no sudo
-
-```sh
-git clone https://github.com/abdullh-alshref/wjd-password.git
-cd wjd-password
-./install.sh
-```
-
-`install.sh` is POSIX `sh`, builds the optimized release binary, installs it to `~/.local/bin/wjd` (override with `WJD_INSTALL_DIR`), checks for common clipboard helpers (`pbcopy`/`pbpaste` on macOS; `wl-copy`/`wl-paste` for Wayland or `xclip`/`xsel` for X11 on Linux), and adds `~/.local/bin` to your shell startup file with a guarded, idempotent PATH block. Clipboard checks are informational and never fail a headless install. It never uses `sudo`. Open a new terminal afterward.
-
-Manual alternative:
-
-```sh
-cargo build --release --locked
-install -m 0755 target/release/wjd ~/.local/bin/wjd
-```
-
-### Windows — no admin
-
-```powershell
-git clone https://github.com/abdullh-alshref/wjd-password.git
-cd wjd-password
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-`install.ps1` checks for Rust/Cargo, builds the release binary, installs `wjd.exe` to `%LOCALAPPDATA%\wjd-password\bin\wjd.exe` (override with `-InstallDir`), and adds that directory to the **user** PATH while preserving existing entries. It needs no administrator rights. Open a new PowerShell window afterward.
-
-### First run
+## First run
 
 ```sh
 wjd init                      # create the encrypted vault (hidden master prompt)
@@ -157,6 +172,9 @@ Run `wjd` with no arguments for the live status banner, or `wjd --help` for full
 | `WJD_CLIPBOARD_TTL` | Clipboard auto-clear delay in seconds (default 20; `0` disables clearing). |
 | `NO_COLOR` | Disable ANSI colors when set to a non-empty value. |
 | `COLUMNS` | Override terminal width detection for the banner (useful for scripts/tests). |
+| `WJD_INSTALL_DIR` | Override the binary install directory used by `install.sh` / `uninstall.sh`. |
+| `WJD_EXTENSION_DIR` | Override the extension install directory used by `install.sh` / `uninstall.sh`. |
+| `CARGO_TARGET_DIR` | Respected when installing/building from source (`--from-source`). |
 
 ### Non-interactive input
 
@@ -194,6 +212,13 @@ Default location: `~/.wjd_pass/` (`%USERPROFILE%\.wjd_pass\` on Windows).
 | `~/.wjd_pass/native_host/` | — | Windows native host manifest files (registered in HKCU). |
 
 Writes are atomic: data is written to a unique private temporary file with mode `0600`, flushed and `fsync`ed, then renamed into place. Secret files are overwritten with zeros before deletion where practical; Windows ACL restrictions use `icacls` for the current user.
+
+Installer locations:
+
+| Platform | Binary | Extension packages |
+| --- | --- | --- |
+| Linux/macOS | `~/.local/bin/wjd` | `~/.local/share/wjd-password/extension/{chrome,firefox}` |
+| Windows | `%LOCALAPPDATA%\wjd-password\bin\wjd.exe` | `%LOCALAPPDATA%\wjd-password\extension\{chrome,firefox}` |
 
 ### Cryptography
 
@@ -243,44 +268,11 @@ The extension source lives in [`extension/`](extension/) and is embedded into th
 - `chrome/` — Manifest V3 with `background.service_worker` and the pinned public `key` that fixes the Chromium extension ID to **`ndnoafheckiaomaloghjfafjaaaefjjj`**.
 - `firefox/` — Manifest V3 with `background.scripts` (`["compat.js", "background.js"]`), a stable Gecko add-on ID **`wjd-password@abdullh-alshref.github.io`**, and no Chromium-only `key`.
 
-The extension popup matches the CLI's dark theme. It shows live vault status, lists saved entries matching the active tab's origin (scheme, host ignoring a leading `www.`, and non-default port), supports one-click copy of username/password with a 20-second clipboard clear, and performs autofill only after an explicit user click on a matching site. The extension declares a strict CSP (`connect-src 'none'`, `script-src 'self'`), uses no `chrome.storage`/`browser.storage`, no network APIs, and no `innerHTML`; DOM content is created safely with `textContent`.
+The installer also places the same verified builds in your per-user application data extension directory (`~/.local/share/wjd-password/extension` on Linux/macOS, `%LOCALAPPDATA%\wjd-password\extension` on Windows).
 
-### Load the browser extension (Chrome, Edge, Brave, Firefox)
+The extension popup matches the CLI's dark theme. It shows live vault status, lists saved entries matching the active tab's origin (scheme, host ignoring a leading `www.`, and non-default port), supports one-click copy of username/password with a 20-second native-host clipboard clear, and performs autofill only after an explicit user click on a matching site. The manifest requests only `nativeMessaging`, `activeTab`, `scripting`, and `clipboardWrite` — no broad host permissions and no always-on all-site content scripts; `content.js` is injected on demand after a user click. The extension declares a strict CSP (`connect-src 'none'`, `script-src 'self'`), uses no `chrome.storage`/`browser.storage`, no network APIs, and no `innerHTML`; DOM content is created safely with `textContent`.
 
-Prerequisite: `wjd` is installed and you have created a vault with `wjd init`.
-
-1. **Register the native bridge and generate the extension folders.**
-   ```sh
-   wjd unlock --ttl 10           # the native host uses this active session; it never asks for the master password
-   wjd browser install           # installs native host manifests and writes ~/.wjd_pass/extension/chrome and firefox
-   ```
-   `wjd browser install` supports Chrome, Chromium, Edge, Brave, and Firefox by default. To select browsers explicitly:
-   ```sh
-   wjd browser install --browser chrome --browser firefox
-   wjd browser install --all
-   wjd browser status --all
-   ```
-
-2. **Load the extension in a Chromium browser (Chrome, Edge, Brave, or Chromium).**
-   1. Open `chrome://extensions` (Edge: `edge://extensions`; Brave: `brave://extensions`).
-   2. Turn on **Developer mode**.
-   3. Click **Load unpacked** and select the `chrome` folder:
-      - Linux/macOS: `~/.wjd_pass/extension/chrome`
-      - Windows: `%USERPROFILE%\.wjd_pass\extension\chrome`
-   4. Confirm the extension ID is `ndnoafheckiaomaloghjfafjaaaefjjj`. Do not remove or replace `key` in `manifest.json`.
-
-3. **Load the extension in Firefox.**
-   1. Open `about:debugging#/runtime/this-firefox`.
-   2. Click **Load Temporary Add-on…** and select `manifest.json` inside the `firefox` folder:
-      - Linux/macOS: `~/.wjd_pass/extension/firefox/manifest.json`
-      - Windows: `%USERPROFILE%\.wjd_pass\extension\firefox\manifest.json`
-   3. Temporary add-ons last until Firefox restarts; load it again afterward if needed.
-
-4. **Check the popup.** Pin/show the wjd extension in your browser toolbar, open it, and click **Refresh**. It should show the unlocked vault status and any saved logins matching the current site. Autofill only happens after an explicit click.
-
-To load the extension in multiple browsers, repeat the steps for each browser. Rerun `wjd browser install` if you move or rebuild the `wjd` binary, then reload the extension.
-
-The native host manifests generated by `wjd browser install` use these per-user locations:
+### Native host manifests
 
 | Platform | Chromium browsers | Firefox |
 | --- | --- | --- |
@@ -300,13 +292,14 @@ Every manifest sets `"type": "stdio"` and points `"path"` at the current canonic
   - `{"cmd":"list"}` → `{ok:true,items:[{name,username,url,tags,updated_at}]}` (never includes passwords).
   - `{"cmd":"get","service":"..."}` → `{ok:true,entry:{name,username,password,url}}` (requires an active session).
   - `{"cmd":"save","service":"...","username":"...","password":"...","url":"https://..."}` → `{ok:true,action:"saved"|"updated",service}`. If `service` is empty, it is derived from the URL hostname with a leading `www.` removed. Username conflicts on an existing service return `conflict`; password changes push the previous password into capped history.
+  - `{"cmd":"schedule_clipboard_clear","digest":"<64 hex>","delay_secs":20}` → `{ok:true,scheduled:true,delay_secs}`. Validates the SHA-256 hex digest and a 1–120 second delay, then spawns the same detached digest-verified clearer used by the CLI; unrelated clipboard contents are never cleared.
 - Errors: `{ok:false,code,message}` where `code` is one of `invalid_request`, `locked`, `not_initialized`, `not_found`, `conflict`, `protocol_error`, `vault_error`, `internal_error`. Error messages never contain passwords.
-- Input bounds: service ≤ 256 chars, username ≤ 1024, password ≤ 4096, URL ≤ 2048; URLs must be `http://` or `https://`; service names reject control characters.
+- Input bounds: service ≤ 256 chars (including URL-derived services), username ≤ 1024, password ≤ 4096, URL ≤ 2048; clipboard digest exactly 64 hex chars and delay 1–120 seconds; URLs must be `http://` or `https://`; service names reject control characters.
 - Caller validation (defense in depth):
   - **Chromium:** first argument must be exactly `chrome-extension://ndnoafheckiaomaloghjfafjaaaefjjj` (optional trailing `/`); any remaining arguments must be `--parent-window=...`.
   - **Firefox:** exactly two arguments — an absolute path whose basename is `com.wjd.password.json` or `com.wjd.password.firefox.json`, and the add-on ID `wjd-password@abdullh-alshref.github.io`.
   - Empty arguments, unknown extension IDs, `moz-extension://` origins on Chromium, and `http(s)://` origins are rejected with exit code 1 and no stdout output.
-- Request and response JSON containing secrets is zeroized after processing; only `get` responses carry a password.
+- Request and response JSON containing passwords or clipboard digests is zeroized after processing; only `get` responses carry a password.
 
 ### Troubleshooting the bridge
 
@@ -314,29 +307,99 @@ Every manifest sets `"type": "stdio"` and points `"path"` at the current canonic
 - **"Vault is locked"**: run `wjd unlock --ttl 5` in a terminal, then press **Refresh** in the popup. The native host intentionally has no master-password prompt.
 - **"The saved URL does not match this site"**: autofill requires the entry URL and active tab URL to share the same origin (scheme, host ignoring a leading `www.`, and non-default port), and re-checks the page origin before filling.
 - **Firefox says "background.service_worker is not supported"**: use the generated `firefox/` build (it uses `background.scripts`), not the Chromium build.
-- **Firefox temporary add-on disappears after restart**: reload `manifest.json` from `~/.wjd_pass/extension/firefox` via `about:debugging`.
+- **Firefox temporary add-on disappears after restart**: reload `manifest.json` from the `firefox` extension folder via `about:debugging`.
 - **`wjd doctor` reports permissions too open**: fix with `chmod 700 ~/.wjd_pass && chmod 600 ~/.wjd_pass/vault.enc ~/.wjd_pass/session.json`, or on Windows let `wjd` recreate/restrict the files with user-only ACLs.
 
 ---
 
-## Development and testing
+## Uninstall
+
+You can uninstall cleanly without Administrator/sudo rights. The encrypted vault, session, and backups are **kept** unless you explicitly opt in to purge them.
+
+### Linux / macOS
 
 ```sh
-cargo fmt --all
+curl -fsSL https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/uninstall.sh | sh
+```
+
+To also delete the encrypted vault, session, and backups:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/uninstall.sh | sh -s -- --purge-vault
+```
+
+Or run `sh uninstall.sh` from a clone of the repository.
+
+### Windows (PowerShell)
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/uninstall.ps1 | iex"
+```
+
+To also delete the vault data directory, add `--purge-vault` / `-PurgeVault` when invoking `uninstall.ps1` directly:
+
+```powershell
+irm https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/uninstall.ps1 -OutFile "$env:TEMP\wjd-uninstall.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:TEMP\wjd-uninstall.ps1" --purge-vault
+```
+
+The uninstaller unregisters the native messaging host, removes the binary, installed extension packages, generated extension builds, and PATH entries.
+
+> **Warning:** `--purge-vault` deletes `~/.wjd_pass` (`%USERPROFILE%\.wjd_pass` on Windows), including the encrypted vault and its backups. This is permanent. Save any passwords you still need first.
+
+---
+
+## Author
+
+**Abdullah Shaker** — [https://github.com/abdullh-alshref](https://github.com/abdullh-alshref)
+
+Built with Rust, Argon2id, HKDF-SHA256, and AES-256-GCM. Local by design.
+
+<details>
+<summary><strong>Developer / Build from Source</strong></summary>
+
+### Requirements
+
+- Rust 1.80 or newer with Cargo (install from [rustup.rs](https://rustup.rs)).
+- Linux, macOS, or Windows.
+- On Linux, clipboard support uses the system clipboard backend (`arboard`); a headless machine may report the clipboard as unavailable and `wjd doctor` treats that as a warning, not a failure.
+
+### Build from a source checkout
+
+```sh
+git clone https://github.com/abdullh-alshref/wjd-password.git
+cd wjd-password
+
+# Install the release binary + extension from source (no sudo/admin), respecting CARGO_TARGET_DIR:
+./install.sh --from-source
+
+# On Windows PowerShell:
+powershell -ExecutionPolicy Bypass -File .\install.ps1 --from-source
+```
+
+Or build and test directly:
+
+```sh
+cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release --locked
+
+# Package the browser extension builds locally:
+cargo run --release --locked -- browser build --output dist
 ```
+
+The installers only fall back to building from source when `--from-source` is passed or no prebuilt release binary exists for the current platform.
 
 The test suite covers:
 
 - Argon2id/HKDF/AES-GCM round-trips, wrong password rejection, key separation, random salt/nonce generation, header/ciphertext tamper detection, and legacy `WJD1` opening.
-- Session creation, expiry deletion, corrupt session cleanup, clipboard digest matching, secure file permissions, backup creation, history capping, and rekey rollback verification.
+- Session creation, expiry deletion, corrupt session cleanup, clipboard digest matching, native-host digest-validated clipboard clearing, secure file permissions, backup creation, history capping, and rekey rollback verification.
 - Generator bias checks/flags, passphrase generation from the 2048-word list, strength scoring, and master-password validation.
-- Native messaging framing (length limits, truncation, invalid JSON), origin validation for Chromium/Firefox, protocol commands/errors, conflict handling, secret-free list responses, and secret wiping.
-- Extension build transforms for Chromium vs. Firefox, pinned extension ID derivation, manifest allow-lists, CSP/network/storage restrictions, and browser manifest installation/status/uninstall.
+- Native messaging framing (length limits, truncation, invalid JSON), origin validation for Chromium/Firefox, protocol commands/errors, URL-derived service bounds, conflict handling, secret/digest wiping, and content-script exception-safe password cleanup.
+- Extension build transforms for Chromium vs. Firefox, pinned extension ID derivation, least-privilege manifest permissions (no broad host permissions or declarative content scripts), CSP/network/storage restrictions, and browser manifest installation/status/uninstall.
 - End-to-end CLI tests in an isolated temporary `WJD_HOME`: banner/NO_COLOR/narrow-width behavior, init/add/get/list/edit/rm, generation, audit, backup, doctor, session expiry, lock, and rekey.
-- `install.sh` is POSIX `sh` and can be syntax-checked with `sh -n install.sh`.
+- `install.sh` is POSIX `sh` and can be syntax-checked with `sh -n install.sh` / `bash -n install.sh`.
 
 Integration tests use `tempfile` directories and never touch your real `~/.wjd_pass`, browser profiles, or vaults.
 
@@ -350,7 +413,7 @@ src/cli.rs                  clap CLI, session-aware commands, prompts, output
 src/crypto.rs               Argon2id + HKDF-SHA256 + AES-256-GCM, WJD1/WJD2 formats
 src/storage.rs              vault schema, atomic save, sessions, backups, rekey
 src/generator.rs            CSPRNG password/passphrase generator and strength
-src/platform.rs             private permissions, atomic writes, secure unlink, wordlist
+src/platform.rs             private permissions, atomic writes, secure unlink, wordlist, Windows VT
 src/clipboard.rs            arboard clipboard copy and digest-verified auto-clear
 src/ui.rs                   theme, banner, status pills, tables
 src/browser.rs              browser paths, native host install/status/uninstall
@@ -359,48 +422,10 @@ src/extension_assets.rs     embedded extension source and browser builds
 src/wordlist.txt            2048-word BIP-39 English wordlist
 extension/                  shared Manifest V3 extension source
 tests/integration.rs        end-to-end CLI, native host, and browser tests
-install.sh                  POSIX no-sudo installer (~/.local/bin)
-install.ps1                 Windows no-admin installer (%LOCALAPPDATA%)
+.github/workflows/release.yml  cross-platform release builds + checksums
+install.sh / install.ps1    one-command installers (release download + SHA-256 verification)
+uninstall.sh / uninstall.ps1  clean per-user uninstallers
 README.md                   this document
 ```
 
----
-
-## Uninstall
-
-> **Warning:** deleting your vault or its backups is permanent. Save any passwords you still need before removing `~/.wjd_pass`.
-
-1. **Remove the browser bridge and extension.** First unregister the native host manifests:
-   ```sh
-   wjd browser uninstall --all
-   ```
-   Then open each browser's extensions page and remove the wjd extension (for Firefox temporary add-ons, remove it from `about:debugging` or restart Firefox).
-
-2. **Lock any active session** (optional, clears the session file immediately):
-   ```sh
-   wjd lock
-   ```
-
-3. **Delete the installed binary.**
-   - Linux/macOS: `rm -f ~/.local/bin/wjd` (or the directory you passed as `WJD_INSTALL_DIR`).
-   - Windows PowerShell: `Remove-Item -Recurse -Force "$env:LOCALAPPDATA\wjd-password"` (or the folder you passed as `-InstallDir`).
-
-4. **Remove the PATH entry.**
-   - Linux/macOS: delete the block between `# >>> wjd password >>>` and `# <<< wjd password <<<` from your shell startup file (`~/.bashrc`, `~/.zshrc`, `~/.profile`, or fish `config.fish`).
-   - Windows: open **Settings → System → About → Advanced system settings → Environment Variables**, edit your **User** variable `Path`, and remove `%LOCALAPPDATA%\wjd-password\bin`. No administrator rights are required.
-
-5. **Delete local vault data** only if you have backups and no longer need the vault:
-   - Linux/macOS: `rm -rf ~/.wjd_pass`
-   - Windows PowerShell: `Remove-Item -Recurse -Force "$env:USERPROFILE\.wjd_pass"`
-
-   This removes the encrypted vault, session file, encrypted backups, generated extension folders, and native host files. If you used custom `WJD_HOME`/`-InstallDir` paths, remove those too.
-
-6. **Optional:** delete the cloned repository folder (`wjd-password/`) if you no longer need the source.
-
----
-
-## Author
-
-**Abdullah Shaker** — [https://github.com/abdullh-alshref](https://github.com/abdullh-alshref)
-
-Built with Rust, Argon2id, HKDF-SHA256, and AES-256-GCM. Local by design.
+</details>

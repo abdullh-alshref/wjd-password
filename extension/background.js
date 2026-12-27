@@ -7,10 +7,9 @@ if (typeof WJDBrowser === "undefined" && typeof importScripts === "function") {
 // The only native host this extension can contact. All traffic stays on the
 // browser's local native messaging pipes; no network or storage APIs are used.
 const NATIVE_HOST = "com.wjd.password";
+const MIN_CLIPBOARD_CLEAR_MS = 1000;
 const MAX_CLIPBOARD_CLEAR_MS = 120000;
 const MAX_SERVICE_LEN = 256;
-
-let clipboardClearTimer = null;
 
 function nativeRequest(message) {
   if (typeof WJDBrowser === "undefined") {
@@ -44,8 +43,14 @@ function cleanService(value) {
 }
 
 function wipePassword(object) {
-  if (object && typeof object === "object" && typeof object.password === "string") {
+  if (!object || typeof object !== "object") {
+    return;
+  }
+  if (typeof object.password === "string") {
     object.password = "";
+  }
+  if (typeof object.digest === "string") {
+    object.digest = "";
   }
 }
 
@@ -206,44 +211,24 @@ async function autofill(tabId, service) {
   }
 }
 
-function scheduleClipboardClear(delayMs) {
-  if (clipboardClearTimer !== null) {
-    clearTimeout(clipboardClearTimer);
-    clipboardClearTimer = null;
+function scheduleClipboardClear(digest, delayMs) {
+  if (typeof digest !== "string" || !/^[0-9a-f]{64}$/i.test(digest)) {
+    return Promise.resolve({
+      ok: false,
+      code: "invalid_request",
+      message: "Invalid clipboard digest."
+    });
   }
   const numeric = Number(delayMs);
   const delay = Math.min(
     MAX_CLIPBOARD_CLEAR_MS,
-    Math.max(1000, Number.isFinite(numeric) ? numeric : 20000)
+    Math.max(MIN_CLIPBOARD_CLEAR_MS, Number.isFinite(numeric) ? numeric : 20000)
   );
-  clipboardClearTimer = setTimeout(async () => {
-    clipboardClearTimer = null;
-    if (typeof WJDBrowser === "undefined") {
-      return;
-    }
-    try {
-      const tabs = await WJDBrowser.queryTabs({
-        active: true,
-        lastFocusedWindow: true
-      });
-      const tab = Array.isArray(tabs) && tabs.length ? tabs[0] : null;
-      if (!tab || !Number.isInteger(tab.id)) {
-        return;
-      }
-      let response = await sendTabMessage(tab.id, { type: "wjdClearClipboard" });
-      if (response && response.code === "no_receiver") {
-        try {
-          await injectContentScript(tab.id);
-          await sendTabMessage(tab.id, { type: "wjdClearClipboard" });
-        } catch (error) {
-          // Best effort only.
-        }
-      }
-    } catch (error) {
-      // Clipboard clearing is best-effort.
-    }
-  }, delay);
-  return { ok: true, delayMs: delay };
+  return nativeRequest({
+    cmd: "schedule_clipboard_clear",
+    digest: digest.toLowerCase(),
+    delay_secs: Math.max(1, Math.ceil(delay / 1000))
+  });
 }
 
 const runtimeApi = WJDBrowser && WJDBrowser.api ? WJDBrowser.api : null;
@@ -283,25 +268,37 @@ if (runtimeApi && runtimeApi.runtime && runtimeApi.runtime.onMessage) {
       return true;
     }
     if (message.type === "wjdAutofill") {
-      autofill(message.tabId, message.service).then((response) => {
-        message.service = "";
-        sendResponse(response);
-      });
+      autofill(message.tabId, message.service)
+        .then((response) => {
+          message.service = "";
+          sendResponse(response);
+        })
+        .catch(() => {
+          message.service = "";
+          sendResponse({
+            ok: false,
+            code: "autofill_error",
+            message: "Autofill failed on this page."
+          });
+        });
       return true;
     }
     if (message.type === "wjdScheduleClipboardClear") {
-      sendResponse(scheduleClipboardClear(message.delayMs));
-      return false;
+      scheduleClipboardClear(message.digest, message.delayMs)
+        .then((response) => {
+          message.digest = "";
+          sendResponse(response);
+        })
+        .catch(() => {
+          message.digest = "";
+          sendResponse({
+            ok: false,
+            code: "clipboard_error",
+            message: "Could not schedule clipboard clear."
+          });
+        });
+      return true;
     }
     return false;
-  });
-}
-
-if (runtimeApi && runtimeApi.runtime && runtimeApi.runtime.onSuspend) {
-  runtimeApi.runtime.onSuspend.addListener(() => {
-    if (clipboardClearTimer !== null) {
-      clearTimeout(clipboardClearTimer);
-      clipboardClearTimer = null;
-    }
   });
 }

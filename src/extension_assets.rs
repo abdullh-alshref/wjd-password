@@ -188,6 +188,27 @@ mod tests {
             firefox["background"]["scripts"],
             json!(["compat.js", "background.js"])
         );
+        for (manifest, browser) in [(&chrome, "chromium"), (&firefox, "firefox")] {
+            let mut permissions: Vec<&str> = manifest["permissions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect();
+            permissions.sort_unstable();
+            assert_eq!(
+                permissions,
+                [
+                    "activeTab",
+                    "clipboardWrite",
+                    "nativeMessaging",
+                    "scripting"
+                ],
+                "{browser} permissions"
+            );
+            assert!(manifest.get("host_permissions").is_none());
+            assert!(manifest.get("content_scripts").is_none());
+        }
         for build in [&builds.chrome, &builds.firefox] {
             for file in [
                 "compat.js",
@@ -236,6 +257,17 @@ mod tests {
             .contains("const payload = { type: \"wjdAutofill\", username, password, origin }"));
         assert!(content.contains("expectedOrigin !== actualOrigin"));
         assert!(content.contains("siteOrigin(window.location.href)"));
+        assert!(content.contains("result = autofill(username, password);"));
+        assert!(content.contains("} finally {"));
+        assert!(!content.contains("wjdClearClipboard"));
+        assert!(!content.contains("navigator.clipboard"));
+        assert!(background.contains("cmd: \"schedule_clipboard_clear\""));
+        assert!(background.contains("scheduleClipboardClear(message.digest, message.delayMs)"));
+        assert!(!background.contains("setTimeout"));
+        assert!(!background.contains("wjdClearClipboard"));
+        assert!(popup.contains("crypto.subtle.digest(\"SHA-256\""));
+        assert!(popup.contains("type: \"wjdScheduleClipboardClear\""));
+        assert!(popup.contains("value = \"\";"));
         assert!(popup.contains("siteOrigin(item.url)"));
         for source in [background, content, popup] {
             assert!(!source.contains("siteHost"));

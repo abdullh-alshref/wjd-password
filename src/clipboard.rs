@@ -43,6 +43,15 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
     diff == 0
 }
 
+/// Validate and normalize a 64-character SHA-256 hex digest to lowercase.
+pub fn normalize_digest_hex(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
 pub fn clipboard_matches_digest(text: &str, digest_hex: &str) -> bool {
     if digest_hex.len() != 64 || !digest_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
@@ -80,6 +89,19 @@ pub fn schedule_clipboard_clear(secret: &str, delay_secs: u64) -> Result<bool> {
     if delay_secs == 0 {
         return Ok(false);
     }
+    schedule_clipboard_clear_digest(&sha256_hex(secret), delay_secs)
+}
+
+/// Spawn a detached background process that waits `delay_secs` and clears the
+/// clipboard only if it still matches `digest` (64-character SHA-256 hex).
+/// Accepts either hex case and passes the normalized digest on stdin.
+pub fn schedule_clipboard_clear_digest(digest: &str, delay_secs: u64) -> Result<bool> {
+    if delay_secs == 0 {
+        return Ok(false);
+    }
+    let digest = Zeroizing::new(
+        normalize_digest_hex(digest).ok_or_else(|| Error::msg("Invalid clipboard digest."))?,
+    );
     let exe = env::current_exe()?;
     let mut command = Command::new(exe);
     command
@@ -107,7 +129,6 @@ pub fn schedule_clipboard_clear(secret: &str, delay_secs: u64) -> Result<bool> {
         .spawn()
         .map_err(|err| Error::msg(format!("Could not schedule clipboard clear: {err}")))?;
     if let Some(mut stdin) = child.stdin.take() {
-        let digest = sha256_hex(secret);
         let _ = stdin.write_all(digest.as_bytes());
         let _ = stdin.write_all(b"\n");
         let _ = stdin.flush();
@@ -138,18 +159,17 @@ pub fn run_clipboard_clear(delay_secs: u64) -> Result<()> {
 /// digest is supplied it is read from stdin, keeping it out of process
 /// arguments and shell history.
 pub fn run_clipboard_clear_with_digest(delay_secs: u64, digest: Option<&str>) -> Result<()> {
-    let from_stdin;
-    let digest = if let Some(given) = digest {
-        given
-    } else {
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line)?;
-        from_stdin = Zeroizing::new(line.trim().to_string());
-        from_stdin.as_str()
-    };
-    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(Error::msg("Invalid clipboard digest."));
-    }
+    let normalized = Zeroizing::new(
+        match digest {
+            Some(given) => normalize_digest_hex(given),
+            None => {
+                let mut line = Zeroizing::new(String::new());
+                std::io::stdin().read_line(&mut line)?;
+                normalize_digest_hex(line.as_str())
+            }
+        }
+        .ok_or_else(|| Error::msg("Invalid clipboard digest."))?,
+    );
     if delay_secs > 0 {
         std::thread::sleep(Duration::from_secs(delay_secs));
     }
@@ -157,7 +177,7 @@ pub fn run_clipboard_clear_with_digest(delay_secs: u64, digest: Option<&str>) ->
         Ok(text) => Zeroizing::new(text),
         Err(_) => return Ok(()),
     };
-    if clipboard_matches_digest(&text, digest) {
+    if clipboard_matches_digest(&text, normalized.as_str()) {
         let _ = clear_clipboard();
     }
     Ok(())
@@ -181,5 +201,24 @@ mod tests {
     #[test]
     fn zero_delay_does_not_spawn_clearer() {
         assert!(!schedule_clipboard_clear("secret", 0).unwrap());
+        assert!(!schedule_clipboard_clear_digest("not-a-digest", 0).unwrap());
+    }
+
+    #[test]
+    fn digest_normalization_accepts_only_sha256_hex() {
+        let digest = sha256_hex("correct-horse");
+        assert_eq!(
+            normalize_digest_hex(&format!("  {}\n", digest.to_ascii_uppercase())),
+            Some(digest.clone())
+        );
+        assert_eq!(normalize_digest_hex(&"a".repeat(63)), None);
+        assert_eq!(normalize_digest_hex(&"g".repeat(64)), None);
+        assert_eq!(normalize_digest_hex(""), None);
+    }
+
+    #[test]
+    fn invalid_digest_is_rejected_before_spawning() {
+        assert!(schedule_clipboard_clear_digest("not-a-digest", 5).is_err());
+        assert!(run_clipboard_clear_with_digest(0, Some("not-a-digest")).is_err());
     }
 }

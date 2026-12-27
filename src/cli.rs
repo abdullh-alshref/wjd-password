@@ -681,6 +681,7 @@ fn dispatch_cli(command: Commands) -> Result<i32> {
 
 /// Parse and execute a CLI invocation. Returns the process exit code.
 pub fn run(args: Vec<String>) -> i32 {
+    ui::init_terminal();
     if args.is_empty() {
         print_banner(&DataPaths::from_env());
         return 0;

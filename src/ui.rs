@@ -2,9 +2,24 @@
 
 use std::env;
 use std::io::{self, IsTerminal};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Once;
 
 use crossterm::terminal;
 use owo_colors::OwoColorize;
+
+static ANSI_SUPPORTED: AtomicBool = AtomicBool::new(true);
+static TERMINAL_INIT: Once = Once::new();
+
+/// Initialize terminal capabilities once at startup. On Windows this enables
+/// Virtual Terminal processing; when that fails (or `NO_COLOR` is set), all
+/// styling falls back to plain text and raw escape codes are never printed.
+pub fn init_terminal() {
+    TERMINAL_INIT.call_once(|| {
+        let enabled = crate::platform::enable_virtual_terminal();
+        ANSI_SUPPORTED.store(enabled, Ordering::Relaxed);
+    });
+}
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const AUTHOR: &str = "Abdullah Shaker";
@@ -30,13 +45,17 @@ impl Theme {
     }
 
     fn for_stream(is_terminal: bool) -> Self {
+        init_terminal();
         let no_color = env::var_os("NO_COLOR")
             .map(|value| !value.is_empty())
             .unwrap_or(false)
             && env::var_os("NO_COLOR").is_some();
         let term_dumb = env::var("TERM").map(|term| term == "dumb").unwrap_or(false);
         Self {
-            enabled: is_terminal && !no_color && !term_dumb,
+            enabled: is_terminal
+                && ANSI_SUPPORTED.load(Ordering::Relaxed)
+                && !no_color
+                && !term_dumb,
         }
     }
 
