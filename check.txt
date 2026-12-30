@@ -288,3 +288,15 @@ wjd-password (`wjd`) is a local, zero-knowledge password manager rewritten in Ru
 ## v0.6.1 Sprint — Phase 4: Release Commit, Tag & Push
 - [x] Commit all release changes, create annotated tag `v0.6.1`, and push `main` plus tag to `origin`.
   - DONE: Commit message `release: v0.6.1 zero-dep prebuilt installers and security pentest hardening`; annotated tag `v0.6.1`; `git push origin main` and `git push origin v0.6.1` completed (verified via `git log`, `git tag -n`, and remote tracking refs). Live release workflow/Windows/macOS installer execution remain to be observed on GitHub Actions and native runners after the tag push.
+
+---
+
+## v0.6.1 Post-Release Consolidation Audit (main)
+- [x] Version story verified consistent at `0.6.1` across metadata and user-facing install docs.
+  - DONE: `Cargo.toml`, `Cargo.lock` (`wjd-password` package), `extension/manifest.json`, CLI/banner tests in `src/ui.rs` and `tests/integration.rs`, `README.md` badge/banner, `.github/workflows/release.yml` dispatch example all report `0.6.1`/`v0.6.1`. `git grep` / `rg --hidden` for `0.6.0` and `0.5.x` outside historical `check.txt` and third-party dependency versions in `Cargo.lock` found zero stale references in README, installers, or workflow. Installers resolve `releases/latest/download`, which currently redirects (HTTP 302) to the `v0.6.1` release.
+- [x] Git working tree and remote state verified clean.
+  - DONE: `git status --short` empty; `main` at `658ff8f` matching `origin/main`; tags `v0.6.1` (annotated, tag object `7182042` -> commit `658ff8f`), plus older `v0.6.0` (annotated `65c5185` -> `c702a41`) and `v0.5.1` (`7602399`) still present locally and remotely (not deleted, pending explicit confirmation).
+- [x] GitHub Actions release workflow validated and `v0.6.1` release confirmed live.
+  - DONE: `.github/workflows/release.yml` parses as valid YAML; triggers on `v*` tags and `workflow_dispatch`; `contents: read` globally with `contents: write` only on the `release` job; matrix builds all 5 standalone targets, packages 5 archives + 2 extension zips, verifies member allowlists/regular files/static musl and publishes unified `checksums.txt`. GitHub API shows workflow run `52725985503` (event `push`, tag `v0.6.1`, commit `658ff8fc`) completed `success` with all 7 jobs successful. Release `v0.6.1` published (not draft/prerelease) with 8 uploaded assets; downloaded every asset, `sha256sum -c checksums.txt` passed 7/7, musl standalone archive has 41 members, its binary prints `wjd password v0.6.1`, and `manifest.json` inside all 4 extension/archive copies reports `0.6.1`.
+- [x] Older releases/tags left untouched pending explicit user confirmation.
+  - DONE: GitHub releases `v0.6.0` and `v0.5.1` remain published; no remote tags/releases deleted and no force-push performed. Exact `gh` verification and optional cleanup commands reported to the user for manual execution.
