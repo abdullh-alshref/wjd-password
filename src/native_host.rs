@@ -147,14 +147,29 @@ fn error_response(code: &str, message: &str) -> Value {
     json!({"ok": false, "code": code, "message": message})
 }
 
+fn wipe_secret_value(value: &mut Value) {
+    match value {
+        Value::String(secret) => secret.zeroize(),
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                wipe_secret_value(item);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                wipe_secret_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn wipe_secrets(value: &mut Value) {
     match value {
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
                 if key == "password" || key == "digest" {
-                    if let Value::String(secret) = item {
-                        secret.zeroize();
-                    }
+                    wipe_secret_value(item);
                 } else {
                     wipe_secrets(item);
                 }
@@ -633,6 +648,19 @@ fn schedule_clipboard_clear_request(payload: &Value) -> HostResult<Value> {
     }))
 }
 
+fn validate_request_fields(
+    object: &serde_json::Map<String, Value>,
+    allowed: &[&str],
+) -> HostResult<()> {
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(HostError::new(
+            "invalid_request",
+            "Request contains unexpected fields.",
+        ));
+    }
+    Ok(())
+}
+
 /// Handle one decoded native messaging request. Never panics on malformed
 /// input and never leaks secrets in error messages.
 pub fn handle_request(request: &Value, paths: &DataPaths) -> Value {
@@ -642,6 +670,16 @@ pub fn handle_request(request: &Value, paths: &DataPaths) -> Value {
     let Some(command) = object.get("cmd").and_then(Value::as_str) else {
         return error_response("invalid_request", "Missing command.");
     };
+    let allowed_fields: &[&str] = match command {
+        "status" | "list" => &["cmd"],
+        "get" => &["cmd", "service"],
+        "save" => &["cmd", "service", "username", "password", "url"],
+        "schedule_clipboard_clear" => &["cmd", "digest", "delay_secs"],
+        _ => return error_response("invalid_request", "Unknown command."),
+    };
+    if let Err(err) = validate_request_fields(object, allowed_fields) {
+        return error_response(err.code, &err.message);
+    }
     let result = match command {
         "status" => Ok(status_response(paths)),
         "list" => list_entries(paths),
@@ -789,6 +827,9 @@ pub fn run_native_host(args: &[String]) -> i32 {
 /// Parse a JSON frame body helper used by tests and callers that have raw
 /// bytes already.
 pub fn parse_request_bytes(bytes: &[u8], paths: &DataPaths) -> Result<Value, Error> {
+    if bytes.len() > MAX_MESSAGE_BYTES {
+        return Err(Error::msg("Message too large"));
+    }
     let mut request: Value = serde_json::from_slice(bytes)?;
     let response = handle_request(&request, paths);
     wipe_secrets(&mut request);
@@ -898,6 +939,7 @@ mod tests {
         let mut bad = (invalid_json.len() as u32).to_le_bytes().to_vec();
         bad.extend_from_slice(invalid_json);
         let (_dir, paths) = paths_and_vault(false);
+        assert!(parse_request_bytes(&vec![b' '; MAX_MESSAGE_BYTES + 1], &paths).is_err());
         let mut reader = &bad[..];
         let mut writer = Vec::new();
         serve(&mut reader, &mut writer, &paths).unwrap();
@@ -905,6 +947,39 @@ mod tests {
         let frame = read_frame(&mut frame_reader).unwrap().unwrap();
         let response: Value = serde_json::from_slice(&frame).unwrap();
         assert_eq!(response["code"], "protocol_error");
+
+        // Exactly MAX_MESSAGE_BYTES is accepted; one byte more is rejected.
+        let mut max_body = vec![b' '; MAX_MESSAGE_BYTES];
+        let status = br#"{"cmd":"status"}"#;
+        max_body[..status.len()].copy_from_slice(status);
+        let mut max_frame = (MAX_MESSAGE_BYTES as u32).to_le_bytes().to_vec();
+        max_frame.extend_from_slice(&max_body);
+        let mut reader = &max_frame[..];
+        let body = read_frame(&mut reader).unwrap().unwrap();
+        assert_eq!(body.len(), MAX_MESSAGE_BYTES);
+        assert!(read_frame(&mut reader).unwrap().is_none());
+
+        // Invalid UTF-8 and excessively nested JSON fail cleanly.
+        let mut nested = String::new();
+        for _ in 0..200 {
+            nested.push('[');
+        }
+        nested.push_str("null");
+        for _ in 0..200 {
+            nested.push(']');
+        }
+        for body in [vec![0xff, 0xfe], nested.into_bytes()] {
+            let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&body);
+            let mut reader = &frame[..];
+            let mut writer = Vec::new();
+            serve(&mut reader, &mut writer, &paths).unwrap();
+            let mut frame_reader = &writer[..];
+            let frame = read_frame(&mut frame_reader).unwrap().unwrap();
+            let response: Value = serde_json::from_slice(&frame).unwrap();
+            assert_eq!(response["code"], "protocol_error");
+            assert_eq!(response["message"], "Invalid JSON message");
+        }
     }
 
     #[test]
@@ -1139,6 +1214,88 @@ mod tests {
     }
 
     #[test]
+    fn strict_schema_rejects_unexpected_fields_and_enforces_boundaries() {
+        let (_dir, paths) = paths_and_vault(true);
+        let digest = clipboard::sha256_hex("secret");
+        for request in [
+            json!({"cmd": "status", "unexpected": "x"}),
+            json!({"cmd": "list", "unexpected": "x"}),
+            json!({"cmd": "get", "service": "github", "unexpected": "x"}),
+            json!({
+                "cmd": "save",
+                "service": "extra",
+                "username": "u",
+                "password": "Leak!Secret",
+                "url": "https://example.com",
+                "unexpected": "x"
+            }),
+            json!({
+                "cmd": "schedule_clipboard_clear",
+                "digest": digest.as_str(),
+                "delay_secs": 20,
+                "unexpected": "x"
+            }),
+        ] {
+            let response = handle_request(&request, &paths);
+            assert_eq!(response["code"], "invalid_request");
+            let rendered = response.to_string();
+            assert!(!rendered.contains("\"unexpected\""));
+            assert!(!rendered.contains("\"x\""));
+            assert!(!rendered.contains("Leak!Secret"));
+        }
+
+        let save = |service: &str, username: &str, password: &str, url: &str| {
+            handle_request(
+                &json!({
+                    "cmd": "save",
+                    "service": service,
+                    "username": username,
+                    "password": password,
+                    "url": url
+                }),
+                &paths,
+            )
+        };
+        let base_url = "https://example.com/";
+        let max_url = format!("{base_url}{}", "a".repeat(MAX_URL_LEN - base_url.len()));
+        let over_url = format!("{base_url}{}", "a".repeat(MAX_URL_LEN + 1 - base_url.len()));
+
+        assert_eq!(
+            save("max-username", &"u".repeat(MAX_USERNAME_LEN), "p", base_url)["ok"],
+            true
+        );
+        assert_eq!(
+            save(
+                "over-username",
+                &"u".repeat(MAX_USERNAME_LEN + 1),
+                "p",
+                base_url
+            )["code"],
+            "invalid_request"
+        );
+        assert_eq!(
+            save("max-password", "u", &"p".repeat(MAX_PASSWORD_LEN), base_url)["ok"],
+            true
+        );
+        assert_eq!(
+            save(
+                "over-password",
+                "u",
+                &"p".repeat(MAX_PASSWORD_LEN + 1),
+                base_url
+            )["code"],
+            "invalid_request"
+        );
+        assert_eq!(save("max-url", "u", "p", &max_url)["ok"], true);
+        assert_eq!(
+            save("over-url", "u", "p", &over_url)["code"],
+            "invalid_request"
+        );
+        assert_eq!(max_url.chars().count(), MAX_URL_LEN);
+        assert_eq!(over_url.chars().count(), MAX_URL_LEN + 1);
+    }
+
+    #[test]
     fn secrets_in_requests_and_responses_are_wiped() {
         let mut request = json!({
             "cmd": "save",
@@ -1153,5 +1310,10 @@ mod tests {
         wipe_secrets(&mut response);
         assert_eq!(response["entry"]["password"], "");
         assert_eq!(response["entry"]["username"], "u");
+
+        let mut nested = json!({"password": {"inner": "nested-secret"}, "digest": ["d"]});
+        wipe_secrets(&mut nested);
+        assert_eq!(nested["password"]["inner"], "");
+        assert_eq!(nested["digest"][0], "");
     }
 }

@@ -1,16 +1,20 @@
 :root {
   color-scheme: dark;
-  --bg: #080d17;
-  --panel: #0f1727;
-  --panel-2: #131e33;
-  --border: #22314b;
-  --text: #e6edf7;
-  --muted: #8a9bb5;
-  --accent: #67e8f9;
-  --accent-strong: #22d3ee;
-  --green: #4ade80;
-  --red: #f87171;
-  --amber: #fbbf24;
+  --obsidian: #0b0d0c;
+  --forest: #0f241b;
+  --brown: #5c3a21;
+  --bg: var(--obsidian);
+  --panel: var(--forest);
+  --panel-2: #153326;
+  --border: #4f3a29;
+  --border-strong: #7a5638;
+  --text: #f3efe6;
+  --muted: #b8c4b8;
+  --accent: #d6b37c;
+  --accent-strong: #c79a63;
+  --green: #8fe0a8;
+  --red: #f28b82;
+  --amber: #e7c36a;
   --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
 }
 
@@ -22,7 +26,10 @@ body {
   margin: 0;
   width: 360px;
   min-height: 180px;
-  background: radial-gradient(circle at 20% 0%, #101d33 0%, var(--bg) 58%);
+  background:
+    radial-gradient(circle at 15% 0%, #153326 0%, transparent 58%),
+    radial-gradient(circle at 100% 100%, rgba(92, 58, 33, 0.32) 0%, transparent 55%),
+    var(--bg);
   color: var(--text);
   font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
 }
@@ -39,15 +46,31 @@ body {
   margin-bottom: 10px;
 }
 
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.brand-mark {
+  display: block;
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  box-shadow: 0 0 0 1px rgba(214, 179, 124, 0.25);
+}
+
+.brand-copy {
+  min-width: 0;
+}
+
 .brand h1 {
   margin: 0;
   font-size: 17px;
   line-height: 1.2;
   letter-spacing: 0.01em;
-}
-
-.diamond {
-  color: var(--accent);
 }
 
 .sub {
@@ -73,6 +96,11 @@ button {
   cursor: pointer;
 }
 
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 button:disabled {
   opacity: 0.55;
   cursor: default;
@@ -86,6 +114,7 @@ button:disabled {
 }
 
 .ghost:hover {
+  border-color: var(--accent);
   background: var(--panel-2);
 }
 
@@ -103,26 +132,26 @@ button:disabled {
 }
 
 .pill.unlocked {
-  border-color: rgba(74, 222, 128, 0.4);
-  background: rgba(74, 222, 128, 0.12);
+  border-color: rgba(143, 224, 168, 0.45);
+  background: rgba(143, 224, 168, 0.12);
   color: var(--green);
 }
 
 .pill.locked {
-  border-color: rgba(248, 113, 113, 0.4);
-  background: rgba(248, 113, 113, 0.12);
-  color: var(--red);
+  border-color: #8a5a36;
+  background: var(--brown);
+  color: #ffb4ab;
 }
 
 .pill.uninitialized {
-  border-color: rgba(251, 191, 36, 0.4);
-  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(231, 195, 106, 0.45);
+  background: rgba(231, 195, 106, 0.12);
   color: var(--amber);
 }
 
 .pill.error {
-  border-color: rgba(248, 113, 113, 0.4);
-  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(242, 139, 130, 0.45);
+  background: rgba(242, 139, 130, 0.12);
   color: var(--red);
 }
 
@@ -227,7 +256,7 @@ code {
 .primary {
   padding: 5px 10px;
   background: var(--accent-strong);
-  color: #04111a;
+  color: var(--obsidian);
 }
 
 .primary:hover {
@@ -274,17 +303,17 @@ code {
 }
 
 .message.ok {
-  border-color: rgba(74, 222, 128, 0.4);
+  border-color: rgba(143, 224, 168, 0.45);
   color: var(--green);
 }
 
 .message.error {
-  border-color: rgba(248, 113, 113, 0.4);
+  border-color: rgba(242, 139, 130, 0.45);
   color: var(--red);
 }
 
 .message.warn {
-  border-color: rgba(251, 191, 36, 0.4);
+  border-color: rgba(231, 195, 106, 0.45);
   color: var(--amber);
 }
 
@@ -293,7 +322,7 @@ code {
   color: var(--muted);
   font-size: 10px;
   text-align: center;
-  opacity: 0.8;
+  opacity: 0.85;
 }
 
 .hidden {

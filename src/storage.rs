@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::{DateTime, Local, SecondsFormat, Utc};
+use jiff::tz::TimeZone;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -22,6 +23,12 @@ pub const VAULT_VERSION: u32 = 3;
 pub const HISTORY_LIMIT: usize = 5;
 pub const DEFAULT_SESSION_TTL_SECONDS: u64 = 300;
 const SESSION_VERSION: u32 = 1;
+/// Session files only hold a version, expiry timestamp, and two base64 keys.
+/// Refuse anything larger so a corrupted/hostile file cannot exhaust memory.
+const MAX_SESSION_FILE_BYTES: u64 = 16 * 1024;
+/// Encrypted vaults should stay well below this size; the cap prevents a
+/// corrupted or hostile file from exhausting memory during read/inspect.
+const MAX_VAULT_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Resolved filesystem locations for vault data. Environment overrides exist
 /// for testing and advanced setups: `WJD_HOME`, `WJD_VAULT_PATH`,
@@ -68,7 +75,7 @@ impl DataPaths {
 }
 
 pub fn now_iso() -> String {
-    Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 pub fn now_unix() -> u64 {
@@ -78,17 +85,38 @@ pub fn now_unix() -> u64 {
         .as_secs()
 }
 
-pub fn parse_iso(value: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .ok()
-        .map(|parsed| parsed.with_timezone(&Utc))
+pub fn parse_iso(value: &str) -> Option<Timestamp> {
+    value.parse::<Timestamp>().ok()
 }
 
 pub fn fmt_time(value: &str) -> String {
     parse_iso(value)
-        .map(|dt| {
-            dt.with_timezone(&Local)
-                .format("%Y-%m-%d %H:%M")
+        .map(|ts| {
+            ts.to_zoned(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
+pub fn fmt_system_time(time: SystemTime) -> String {
+    Timestamp::try_from(time)
+        .ok()
+        .map(|ts| {
+            ts.to_zoned(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_else(|| "—".to_string())
+}
+
+pub fn fmt_unix_hms(seconds: u64) -> String {
+    i64::try_from(seconds)
+        .ok()
+        .and_then(|value| Timestamp::from_second(value).ok())
+        .map(|ts| {
+            ts.to_zoned(TimeZone::system())
+                .strftime("%H:%M:%S")
                 .to_string()
         })
         .unwrap_or_else(|| "—".to_string())
@@ -96,7 +124,7 @@ pub fn fmt_time(value: &str) -> String {
 
 pub fn days_since(value: &str) -> Option<i64> {
     parse_iso(value).map(|dt| {
-        let seconds = (Utc::now() - dt).num_seconds();
+        let seconds = Timestamp::now().duration_since(dt).as_secs();
         if seconds <= 0 {
             0
         } else {
@@ -278,16 +306,18 @@ pub fn serialize_vault(vault: &mut Vault) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub fn vault_exists(paths: &DataPaths) -> bool {
-    paths.vault_path.is_file()
+    fs::symlink_metadata(&paths.vault_path)
+        .map(|meta| meta.file_type().is_file())
+        .unwrap_or(false)
 }
 
 pub fn read_vault_blob(paths: &DataPaths) -> Result<Vec<u8>> {
-    match fs::read(&paths.vault_path) {
-        Ok(bytes) => Ok(bytes),
+    match platform::read_regular_file_bounded(&paths.vault_path, MAX_VAULT_FILE_BYTES) {
+        Ok((bytes, _identity)) => Ok(bytes),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             Err(Error::msg("Vault not found. Run: wjd init"))
         }
-        Err(err) => Err(err.into()),
+        Err(err) => Err(Error::msg(format!("Could not read vault safely: {err}"))),
     }
 }
 
@@ -407,7 +437,7 @@ pub fn rekey_vault(
     new_password: &str,
     params: KdfParams,
 ) -> Result<SavedVault> {
-    let old_blob = fs::read(&paths.vault_path).ok();
+    let old_blob = read_vault_blob(paths)?;
     let plaintext = serialize_vault(vault)?;
     let sealed = crypto::seal_with_password(&plaintext, new_password, params)?;
     let SealedVault {
@@ -427,18 +457,20 @@ pub fn rekey_vault(
 
     platform::atomic_write_private(&paths.vault_path, &blob, true)?;
 
-    let disk_ok = fs::read(&paths.vault_path)
+    let disk_ok = read_vault_blob(paths)
         .ok()
         .and_then(|bytes| crypto::open_with_password(&bytes, new_password).ok())
         .map(|opened| opened.plaintext.as_slice() == plaintext.as_slice())
         .unwrap_or(false);
     if !disk_ok {
-        if let Some(old) = old_blob {
-            let _ = platform::atomic_write_private(&paths.vault_path, &old, true);
-        }
-        return Err(Error::msg(
-            "Rekey verification failed; previous vault was restored.",
-        ));
+        return match platform::atomic_write_private(&paths.vault_path, &old_blob, true) {
+            Ok(()) => Err(Error::msg(
+                "Rekey verification failed; previous vault was restored.",
+            )),
+            Err(restore_err) => Err(Error::msg(format!(
+                "Rekey verification failed and restoring the previous vault failed ({restore_err}). Back up the vault file before retrying."
+            ))),
+        };
     }
     Ok(SavedVault { keys, salt, params })
 }
@@ -495,32 +527,44 @@ pub fn create_session(paths: &DataPaths, keys: &DerivedKeys, ttl_seconds: u64) -
 }
 
 /// Load the active session. Expired or malformed session files are deleted
-/// immediately before returning `None`.
+/// immediately before returning `None`, but only when the file is still the
+/// exact unchanged regular file that was read (no symlink following and no
+/// deleting a newer session created concurrently).
 pub fn get_active_session(paths: &DataPaths) -> Result<Option<ActiveSession>> {
-    let mut raw = match fs::read(&paths.session_path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
+    let (raw, identity) =
+        match platform::read_regular_file_bounded(&paths.session_path, MAX_SESSION_FILE_BYTES) {
+            Ok((bytes, identity)) => (Zeroizing::new(bytes), identity),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            // Symlinks, non-regular entries, concurrent swaps, and oversized files
+            // are treated as "no session" without touching whatever is at the path.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(err) => return Err(err.into()),
+        };
     let parsed: std::result::Result<SessionFile, _> = serde_json::from_slice(&raw);
-    raw.zeroize();
     let session = match parsed {
         Ok(session) => session,
         Err(_) => {
-            let _ = clear_session(paths);
+            let _ = platform::secure_unlink_if_unchanged(&paths.session_path, &identity, &raw);
             return Ok(None);
         }
     };
     if session.version != SESSION_VERSION || now_unix() >= session.expires_at {
         drop(session);
-        let _ = clear_session(paths);
+        let _ = platform::secure_unlink_if_unchanged(&paths.session_path, &identity, &raw);
         return Ok(None);
     }
     let enc_vec = match BASE64.decode(&session.enc_key) {
         Ok(bytes) if bytes.len() == KEY_LEN => Zeroizing::new(bytes),
         _ => {
             drop(session);
-            let _ = clear_session(paths);
+            let _ = platform::secure_unlink_if_unchanged(&paths.session_path, &identity, &raw);
             return Ok(None);
         }
     };
@@ -528,7 +572,7 @@ pub fn get_active_session(paths: &DataPaths) -> Result<Option<ActiveSession>> {
         Ok(bytes) if bytes.len() == KEY_LEN => Zeroizing::new(bytes),
         _ => {
             drop(session);
-            let _ = clear_session(paths);
+            let _ = platform::secure_unlink_if_unchanged(&paths.session_path, &identity, &raw);
             return Ok(None);
         }
     };
@@ -564,12 +608,15 @@ pub fn backup_vault(paths: &DataPaths, dir: Option<&Path>) -> Result<PathBuf> {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| paths.backup_dir.clone());
     platform::secure_create_dir_all(&backup_dir)?;
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
+    let stamp = Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
     let mut target = backup_dir.join(format!("vault-{stamp}.enc"));
     let mut counter = 1u32;
-    while target.exists() {
+    while fs::symlink_metadata(&target).is_ok() {
         target = backup_dir.join(format!("vault-{stamp}-{counter}.enc"));
         counter += 1;
+        if counter > 1024 {
+            return Err(Error::msg("Could not allocate a unique backup filename."));
+        }
     }
     platform::atomic_write_private(&target, &blob, true)?;
     Ok(target)
@@ -665,6 +712,31 @@ mod tests {
         assert!(!paths.session_path.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn vault_read_and_backup_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = DataPaths::with_base(dir.path().join("data"));
+        paths.ensure_data_dir().unwrap();
+        let target = dir.path().join("target.enc");
+        fs::write(&target, b"not-a-vault").unwrap();
+        symlink(&target, &paths.vault_path).unwrap();
+        assert!(!vault_exists(&paths));
+        assert!(read_vault_blob(&paths).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"not-a-vault");
+
+        // Backup directory symlink is refused rather than followed.
+        let real_backup = dir.path().join("real-backups");
+        fs::create_dir(&real_backup).unwrap();
+        let link_backup = dir.path().join("backups-link");
+        symlink(&real_backup, &link_backup).unwrap();
+        let good_paths = DataPaths::with_base(dir.path().join("good"));
+        fs::create_dir_all(&good_paths.data_dir).unwrap();
+        fs::write(dir.path().join("good-blob"), b"data").unwrap();
+        assert!(backup_vault(&good_paths, Some(&link_backup)).is_err());
+    }
+
     #[test]
     fn backup_is_encrypted_private_and_loadable() {
         let (_dir, paths) = temp_paths();
@@ -731,5 +803,57 @@ mod tests {
         }
         assert_eq!(entry.history.len(), HISTORY_LIMIT);
         assert_eq!(entry.history[0].password, "old-password-3");
+    }
+
+    #[test]
+    fn malformed_missing_and_oversized_sessions_never_panic() {
+        let (_dir, paths) = temp_paths();
+        assert!(get_active_session(&paths).unwrap().is_none());
+        assert_eq!(session_remaining(&paths), 0);
+
+        let cases: Vec<&[u8]> = vec![
+            b"",
+            b"{not json",
+            b"null",
+            b"[]",
+            br#"{"version":1,"expires_at":"soon","enc_key":"","auth_key":""}"#,
+            br#"{"version":1,"expires_at":9999999999,"enc_key":"bad","auth_key":"bad"}"#,
+            br#"{"version":999,"expires_at":9999999999,"enc_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","auth_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}"#,
+        ];
+        for case in cases {
+            fs::write(&paths.session_path, case).unwrap();
+            assert!(get_active_session(&paths).unwrap().is_none());
+            assert!(
+                !paths.session_path.exists(),
+                "malformed/expired session must be removed: {:?}",
+                String::from_utf8_lossy(case)
+            );
+        }
+
+        // Oversized session files are rejected without unbounded allocation.
+        let huge = vec![b' '; (MAX_SESSION_FILE_BYTES + 1) as usize];
+        fs::write(&paths.session_path, &huge).unwrap();
+        assert!(get_active_session(&paths).unwrap().is_none());
+        assert!(paths.session_path.exists());
+        fs::remove_file(&paths.session_path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_symlink_is_never_followed_or_overwritten() {
+        use std::os::unix::fs::symlink;
+        let (_dir, paths) = temp_paths();
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        let target = paths.data_dir.join("target.txt");
+        fs::write(&target, b"keep-me").unwrap();
+        symlink(&target, &paths.session_path).unwrap();
+
+        assert!(get_active_session(&paths).unwrap().is_none());
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me");
+
+        // Explicit clear removes only the symlink entry, never its target.
+        clear_session(&paths).unwrap();
+        assert!(!paths.session_path.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"keep-me");
     }
 }

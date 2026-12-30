@@ -61,13 +61,27 @@ impl Sandbox {
             .env_remove("WJD_SESSION_PATH")
             .env_remove("WJD_BACKUP_DIR")
             .env_remove("WJD_CLIPBOARD_TTL")
+            .env_remove("WJD_NO_GUIDE")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env_remove("SSH_CONNECTION")
+            .env_remove("SSH_CLIENT")
+            .env_remove("SSH_TTY")
+            .env_remove("SESSIONNAME")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd
     }
 
     fn run(&self, args: &[&str], input: Option<&str>) -> Output {
+        self.run_with_env(args, input, &[])
+    }
+
+    fn run_with_env(&self, args: &[&str], input: Option<&str>, envs: &[(&str, &str)]) -> Output {
         let mut cmd = self.command(args);
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
         if input.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -178,13 +192,22 @@ fn banner_shows_required_branding_and_respects_no_color_and_width() {
         !text.contains('\u{1b}'),
         "NO_COLOR output must not contain ANSI escapes"
     );
+    let target = wjd_password::ui::build_target();
     for needle in [
-        "wjd password",
-        "v0.5.0",
+        "WJD",
+        "v0.6.0",
         "Abdullah Shaker",
-        "https://github.com/abdullh-alshref",
-        "Argon2id · HKDF-SHA256 · AES-256-GCM · Rust",
+        "https://github.com/abdullh-alshref/wjd-password",
+        target,
+        "ARGON2ID • HKDF-SHA256 • AES-256-GCM • ZEROIZE",
         "NOT INITIALIZED",
+        "Format",
+        "Clipboard",
+        "Storage",
+        "VAULT",
+        "SECRETS",
+        "SECURITY",
+        "BRIDGE",
         "init",
         "unlock",
         "lock",
@@ -200,16 +223,22 @@ fn banner_shows_required_branding_and_respects_no_color_and_width() {
         "backup",
         "rekey",
         "browser install",
-        "Quick start",
+        "01 wjd init",
+        "02 wjd add <name> --gen",
+        "03 wjd get <name>",
         "wjd --help",
     ] {
         assert!(text.contains(needle), "banner missing {needle:?}:\n{text}");
     }
+    assert!(
+        text.contains('┌') && text.contains('┐') && text.contains('└') && text.contains('┘'),
+        "banner must use sharp ANSI box borders:\n{text}"
+    );
 
-    let first_line_widths: std::collections::HashSet<usize> =
+    let normal_widths: std::collections::HashSet<usize> =
         text.lines().map(|line| line.chars().count()).collect();
     assert_eq!(
-        first_line_widths,
+        normal_widths,
         std::collections::HashSet::from([76]),
         "normal banner rows must all align to the box width:\n{text}"
     );
@@ -230,7 +259,23 @@ fn banner_shows_required_branding_and_respects_no_color_and_width() {
         "60-column banner must stay aligned and truncate safely:\n{mid_text}"
     );
 
-    // Narrow terminal still carries the essential identity and status.
+    // Piped/non-TTY output stays plain even when NO_COLOR is absent.
+    let piped = sb
+        .command(&[])
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(piped.status.success());
+    let piped_text = stdout_text(&piped);
+    assert!(
+        !piped_text.contains('\u{1b}'),
+        "non-TTY output must not contain ANSI escapes"
+    );
+
+    // Narrow terminal still carries the essential identity, diagnostics,
+    // grouped commands, and bootstrap steps.
     let output = sb
         .command(&[])
         .env("COLUMNS", "38")
@@ -239,15 +284,79 @@ fn banner_shows_required_branding_and_respects_no_color_and_width() {
         .unwrap();
     assert!(output.status.success());
     let narrow = stdout_text(&output);
-    assert!(narrow.contains("wjd password"));
-    assert!(narrow.contains("Abdullah Shaker"));
-    assert!(narrow.contains("NOT INITIALIZED"));
-    assert!(narrow.contains("Quick start"));
-    assert!(narrow.contains("wjd --help"));
+    for needle in [
+        "WJD",
+        "v0.6.0",
+        "Abdullah Shaker",
+        "NOT INITIALIZED",
+        "VAULT",
+        "SECURITY",
+        "BRIDGE",
+        "01 wjd init",
+        "02 wjd add <name> --gen",
+        "03 wjd get <name>",
+        "wjd --help",
+    ] {
+        assert!(
+            narrow.contains(needle),
+            "narrow banner missing {needle:?}:\n{narrow}"
+        );
+    }
     assert!(!narrow.contains('\u{1b}'));
 
     let version = sb.run_ok(&["--version"], None);
-    assert!(version.contains("wjd password v0.5.0"));
+    assert!(version.contains("wjd password v0.6.0"));
+}
+
+#[test]
+fn entry_validation_and_typo_suggestions_are_actionable() {
+    let sb = Sandbox::new();
+    sb.seed_vault(&[(
+        "github",
+        "alice",
+        "Secret-Password-1!",
+        "https://github.com",
+    )]);
+
+    let empty = sb.run_err(&["add", "   ", "--no-copy"], None);
+    assert!(empty.contains("cannot be empty"), "{empty}");
+
+    let too_long = sb.run_err(&["add", &"a".repeat(129), "--no-copy"], None);
+    assert!(too_long.contains("too long"), "{too_long}");
+
+    let control = sb.run_err(&["add", "bad\nname", "--no-copy"], None);
+    assert!(control.contains("control characters"), "{control}");
+
+    let bad_username = sb.run_err(&["add", "valid", "-u", "alice\nadmin", "--no-copy"], None);
+    assert!(bad_username.contains("Username"), "{bad_username}");
+
+    let bad_url = sb.run_err(
+        &[
+            "add",
+            "valid",
+            "--url",
+            "https://example.com/\u{1b}[31m",
+            "--no-copy",
+        ],
+        None,
+    );
+    assert!(bad_url.contains("URL"), "{bad_url}");
+
+    for command in [
+        vec!["get", "githbu", "--show"],
+        vec!["edit", "githbu", "-u", "bob"],
+        vec!["rm", "githbu", "-y"],
+    ] {
+        let err = sb.run_err(&command, None);
+        assert!(
+            err.contains("Did you mean 'github'?"),
+            "expected suggestion for {command:?}: {err}"
+        );
+    }
+
+    let doctor = sb.run(&["doctor"], None);
+    let doctor_text = stdout_text(&doctor);
+    assert!(doctor_text.contains("Clipboard"), "{doctor_text}");
 }
 
 #[test]
@@ -889,6 +998,15 @@ fn native_host_protocol_and_origin_validation() {
             },
             "Invalid JSON message",
         ),
+        (
+            {
+                let body = [0xff, 0xfe];
+                let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+                bytes.extend_from_slice(&body);
+                bytes
+            },
+            "Invalid JSON message",
+        ),
     ];
     for (bytes, expected) in cases {
         let output = run_host_raw(&sb, &[chrome_origin()], &bytes);
@@ -901,6 +1019,78 @@ fn native_host_protocol_and_origin_validation() {
         assert_eq!(frames[0]["ok"], false);
         assert_eq!(frames[0]["code"], "protocol_error");
         assert_eq!(frames[0]["message"], expected);
+    }
+
+    // Exactly the 1 MiB frame limit is accepted; trailing whitespace is valid JSON.
+    let mut max_body = vec![b' '; 1024 * 1024];
+    let status = br#"{"cmd":"status"}"#;
+    max_body[..status.len()].copy_from_slice(status);
+    let mut max_frame = (max_body.len() as u32).to_le_bytes().to_vec();
+    max_frame.extend_from_slice(&max_body);
+    let output = run_host_raw(&sb, &[chrome_origin()], &max_frame);
+    assert!(output.status.success());
+    let frames = parse_frames(&output.stdout);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["ok"], true);
+    assert_eq!(frames[0]["initialized"], true);
+}
+
+#[test]
+fn native_host_strict_schema_and_boundary_inputs() {
+    let sb = Sandbox::new();
+    sb.seed_vault(&[("example.com", "alice", "Secret!234", "https://example.com")]);
+    let digest = "a".repeat(64);
+    let base_url = "https://example.com/";
+    let max_url = format!("{base_url}{}", "a".repeat(2048 - base_url.len()));
+    let over_url = format!("{base_url}{}", "a".repeat(2049 - base_url.len()));
+
+    let requests = vec![
+        json!({"cmd": "status", "unexpected": "x"}),
+        json!({"cmd": "list", "unexpected": "x"}),
+        json!({"cmd": "get", "service": "example.com", "unexpected": "x"}),
+        json!({
+            "cmd": "save",
+            "service": "extra",
+            "username": "u",
+            "password": "Leak!Secret",
+            "url": "https://example.com",
+            "unexpected": "x"
+        }),
+        json!({
+            "cmd": "schedule_clipboard_clear",
+            "digest": digest.as_str(),
+            "delay_secs": 20,
+            "unexpected": "x"
+        }),
+        json!({"cmd": "save", "service": "max-username", "username": "u".repeat(1024), "password": "p", "url": base_url}),
+        json!({"cmd": "save", "service": "over-username", "username": "u".repeat(1025), "password": "p", "url": base_url}),
+        json!({"cmd": "save", "service": "max-password", "username": "u", "password": "p".repeat(4096), "url": base_url}),
+        json!({"cmd": "save", "service": "over-password", "username": "u", "password": "p".repeat(4097), "url": base_url}),
+        json!({"cmd": "save", "service": "max-url", "username": "u", "password": "p", "url": max_url}),
+        json!({"cmd": "save", "service": "over-url", "username": "u", "password": "p", "url": over_url}),
+        json!({"cmd": "schedule_clipboard_clear", "digest": "a".repeat(65), "delay_secs": 20}),
+        json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str(), "delay_secs": 121}),
+        json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str(), "delay_secs": -1}),
+        json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str(), "delay_secs": 1.5}),
+        json!({"cmd": "schedule_clipboard_clear", "digest": digest.as_str(), "delay_secs": "20"}),
+    ];
+    let responses = run_host_requests(&sb, &[], &requests);
+    for response in &responses[..5] {
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["code"], "invalid_request");
+        let rendered = response.to_string();
+        assert!(!rendered.contains("\"unexpected\""));
+        assert!(!rendered.contains("\"x\""));
+        assert!(!rendered.contains("Leak!Secret"));
+    }
+    assert_eq!(responses[5]["ok"], true, "max username accepted");
+    assert_eq!(responses[6]["code"], "invalid_request");
+    assert_eq!(responses[7]["ok"], true, "max password accepted");
+    assert_eq!(responses[8]["code"], "invalid_request");
+    assert_eq!(responses[9]["ok"], true, "max URL accepted");
+    assert_eq!(responses[10]["code"], "invalid_request");
+    for response in &responses[11..] {
+        assert_eq!(response["code"], "invalid_request");
     }
 }
 
@@ -918,6 +1108,57 @@ fn assert_list_three(response: &Value) {
 }
 
 #[test]
+fn init_materializes_guide_once_and_respects_opt_out() {
+    let sb = Sandbox::new();
+    let no_open = sb.run_ok(
+        &["init", "--no-open"],
+        Some(&format!("{MASTER}\n{MASTER}\n")),
+    );
+    assert!(no_open.contains("Vault initialized"), "{no_open}");
+    assert!(
+        no_open.contains("skipped (--no-open / WJD_NO_GUIDE)"),
+        "{no_open}"
+    );
+    let guide_dir = sb.wjd_home().join("guide");
+    assert_private_dir(&guide_dir);
+    let guide_html = guide_dir.join("guide.html");
+    assert!(guide_html.is_file());
+    assert!(fs::read_to_string(&guide_html)
+        .unwrap()
+        .contains("quick-start guide"));
+    assert!(guide_dir.join("guide.css").is_file());
+    assert!(guide_dir.join("guide.js").is_file());
+    assert!(!sb.wjd_home().join(".guide_shown").exists());
+
+    let env_sb = Sandbox::new();
+    let env_output = env_sb.run_with_env(
+        &["init"],
+        Some(&format!("{MASTER}\n{MASTER}\n")),
+        &[("WJD_NO_GUIDE", "1")],
+    );
+    assert!(env_output.status.success(), "{env_output:?}");
+    let env_text = stdout_text(&env_output);
+    assert!(
+        env_text.contains("skipped (--no-open / WJD_NO_GUIDE)"),
+        "{env_text}"
+    );
+    assert!(!env_sb.wjd_home().join(".guide_shown").exists());
+
+    let shown_sb = Sandbox::new();
+    let shown = shown_sb.run_ok(&["init"], Some(&format!("{MASTER}\n{MASTER}\n")));
+    assert!(shown.contains("Vault initialized"), "{shown}");
+    let guide_path = shown_sb.wjd_home().join("guide").join("guide.html");
+    assert!(shown.contains("Guide :"), "{shown}");
+    assert!(shown.contains(&guide_path.display().to_string()), "{shown}");
+    let marker = shown_sb.wjd_home().join(".guide_shown");
+    assert_private_file(&marker);
+    assert_eq!(
+        wjd_password::guide::show_once(&shown_sb.wjd_home(), false),
+        wjd_password::guide::GuideAction::AlreadyShown
+    );
+}
+
+#[test]
 fn browser_build_install_status_uninstall() {
     let sb = Sandbox::new();
 
@@ -930,6 +1171,12 @@ fn browser_build_install_status_uninstall() {
     assert!(built.contains("Browser extensions built"));
     let chrome_dir = dist.join("chrome");
     let firefox_dir = dist.join("firefox");
+    let expected_icons = json!({
+        "16": "icons/icon16.png",
+        "32": "icons/icon32.png",
+        "48": "icons/icon48.png",
+        "128": "icons/icon128.png"
+    });
     for dir in [&chrome_dir, &firefox_dir] {
         for file in [
             "manifest.json",
@@ -939,11 +1186,47 @@ fn browser_build_install_status_uninstall() {
             "popup.html",
             "popup.css",
             "popup.js",
+            "guide.html",
+            "guide.css",
+            "guide.js",
         ] {
             assert!(
                 dir.join(file).is_file(),
                 "missing {}",
                 dir.join(file).display()
+            );
+        }
+        for (icon, expected) in [
+            (
+                "icons/icon.svg",
+                &include_bytes!("../extension/icons/icon.svg")[..],
+            ),
+            (
+                "icons/icon16.png",
+                &include_bytes!("../extension/icons/icon16.png")[..],
+            ),
+            (
+                "icons/icon32.png",
+                &include_bytes!("../extension/icons/icon32.png")[..],
+            ),
+            (
+                "icons/icon48.png",
+                &include_bytes!("../extension/icons/icon48.png")[..],
+            ),
+            (
+                "icons/icon128.png",
+                &include_bytes!("../extension/icons/icon128.png")[..],
+            ),
+        ] {
+            assert!(
+                dir.join(icon).is_file(),
+                "missing {}",
+                dir.join(icon).display()
+            );
+            assert_eq!(
+                fs::read(dir.join(icon)).unwrap(),
+                expected,
+                "built icon bytes changed for {icon}"
             );
         }
     }
@@ -954,6 +1237,8 @@ fn browser_build_install_status_uninstall() {
     assert!(chrome["key"].is_string());
     assert!(chrome.get("browser_specific_settings").is_none());
     assert_eq!(chrome["nativeMessaging"], Value::Null);
+    assert_eq!(chrome["icons"], expected_icons);
+    assert_eq!(chrome["action"]["default_icon"], expected_icons);
     let permissions: Vec<&str> = chrome["permissions"]
         .as_array()
         .unwrap()
@@ -970,17 +1255,29 @@ fn browser_build_install_status_uninstall() {
         ]
     );
     assert!(chrome.get("host_permissions").is_none());
+    assert!(chrome.get("optional_permissions").is_none());
     assert!(chrome.get("content_scripts").is_none());
+    assert!(chrome.get("web_accessible_resources").is_none());
+    assert!(chrome.get("externally_connectable").is_none());
     let csp = chrome["content_security_policy"]["extension_pages"]
         .as_str()
         .unwrap();
+    assert!(csp.contains("default-src 'self'"));
     assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("connect-src 'none'"));
+    assert!(csp.contains("img-src 'self'"));
+    assert!(!csp.contains("data:"));
+    assert!(!csp.contains("unsafe-inline"));
+    assert!(!csp.contains("unsafe-eval"));
+    assert!(!csp.contains("http:"));
+    assert!(!csp.contains("https:"));
 
     let firefox: Value =
         serde_json::from_slice(&fs::read(firefox_dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(firefox["manifest_version"], 3);
     assert!(firefox.get("key").is_none());
+    assert_eq!(firefox["icons"], expected_icons);
+    assert_eq!(firefox["action"]["default_icon"], expected_icons);
     assert_eq!(
         firefox["background"]["scripts"],
         json!(["compat.js", "background.js"])
@@ -992,21 +1289,50 @@ fn browser_build_install_status_uninstall() {
     assert!(firefox["browser_specific_settings"]["gecko"]["strict_min_version"].is_string());
     assert_eq!(firefox["permissions"], chrome["permissions"]);
     assert!(firefox.get("host_permissions").is_none());
+    assert!(firefox.get("optional_permissions").is_none());
     assert!(firefox.get("content_scripts").is_none());
+    assert!(firefox.get("web_accessible_resources").is_none());
+    assert!(firefox.get("externally_connectable").is_none());
+    let firefox_csp = firefox["content_security_policy"]["extension_pages"]
+        .as_str()
+        .unwrap();
+    assert!(!firefox_csp.contains("unsafe-inline"));
+    assert!(!firefox_csp.contains("unsafe-eval"));
 
     // Embedded source avoids storage/network APIs and inline HTML injection.
     for dir in [&chrome_dir, &firefox_dir] {
-        let all = ["compat.js", "background.js", "content.js", "popup.js"]
-            .iter()
-            .map(|file| fs::read_to_string(dir.join(file)).unwrap())
-            .collect::<String>();
+        let all = [
+            "compat.js",
+            "background.js",
+            "content.js",
+            "popup.js",
+            "guide.html",
+            "guide.css",
+            "guide.js",
+        ]
+        .iter()
+        .map(|file| fs::read_to_string(dir.join(file)).unwrap())
+        .collect::<String>();
         for forbidden in [
             "chrome.storage",
             "browser.storage",
+            "localStorage",
+            "sessionStorage",
+            "indexedDB",
+            "document.cookie",
             "XMLHttpRequest",
             "fetch(",
+            "WebSocket",
+            "sendBeacon",
             "eval(",
+            "new Function",
             "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+            "postMessage",
+            "console.",
+            "debugger",
         ] {
             assert!(
                 !all.contains(forbidden),
@@ -1017,11 +1343,17 @@ fn browser_build_install_status_uninstall() {
         let content = fs::read_to_string(dir.join("content.js")).unwrap();
         let popup = fs::read_to_string(dir.join("popup.js")).unwrap();
         assert!(background.contains("cmd: \"schedule_clipboard_clear\""));
+        assert!(background.contains("frameId: 0"));
+        assert!(background.contains("function hasOnlyFields"));
+        assert!(background.contains("wipePassword(response)"));
+        assert!(background.contains("wipePassword(value, seen)"));
         assert!(!background.contains("setTimeout"));
         assert!(!background.contains("wjdClearClipboard"));
         assert!(popup.contains("crypto.subtle.digest(\"SHA-256\""));
         assert!(popup.contains("type: \"wjdScheduleClipboardClear\""));
+        assert!(popup.contains("clipboard auto-clear unavailable"));
         assert!(content.contains("result = autofill(username, password);"));
+        assert!(content.contains("window.top !== window"));
         assert!(content.contains("} finally {"));
         assert!(!content.contains("wjdClearClipboard"));
         assert!(!content.contains("navigator.clipboard"));
@@ -1151,4 +1483,179 @@ fn browser_build_install_status_uninstall() {
     assert!(removed.contains("Removed 2"));
     assert!(!expected_manifests[0].1.exists());
     assert!(!expected_manifests[4].1.exists());
+}
+
+#[test]
+fn session_ttl_and_compact_status_are_fast_non_secret_and_quiet() {
+    let sb = Sandbox::new();
+
+    // Uninitialized: empty TTL helper, compact status has no paths or colors.
+    let out = sb.run(&["session-ttl"], None);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    let compact = sb.run_ok(&["status", "--compact"], None);
+    assert_eq!(compact.trim(), "not_initialized");
+    assert!(!compact.contains('\u{1b}'));
+
+    // Unlocked: TTL helper prints only remaining seconds.
+    sb.seed_vault(&[("example.com", "alice", "Secret!234", "https://example.com")]);
+    let out = sb.run(&["session-ttl"], None);
+    assert!(out.status.success());
+    assert!(out.stderr.is_empty());
+    let text = stdout_text(&out);
+    assert!(!text.contains('\u{1b}'));
+    let secs: u64 = text.trim().parse().expect("TTL must be an integer");
+    assert!(secs > 0 && secs <= 300, "unexpected TTL: {secs}");
+
+    let compact = sb.run_ok(&["status", "--compact"], None);
+    let compact = compact.trim();
+    let compact_secs: u64 = compact
+        .strip_prefix("unlocked ")
+        .expect("compact status must report unlocked")
+        .parse()
+        .expect("compact TTL must be an integer");
+    assert!(compact_secs > 0 && compact_secs <= 300);
+    assert!(!compact.contains('\u{1b}'));
+    assert!(!compact.contains("vault.enc"));
+    assert!(!compact.contains(&sb.wjd_home().display().to_string()));
+    assert!(!compact.contains("Secret!234"));
+    assert!(!compact.contains("example.com"));
+
+    // Malformed session is ignored quietly and cleaned up.
+    fs::write(sb.session_path(), b"{broken").unwrap();
+    let out = sb.run(&["session-ttl"], None);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    assert!(!sb.session_path().exists());
+    assert_eq!(sb.run_ok(&["status", "--compact"], None).trim(), "locked");
+
+    // Locked: empty TTL helper.
+    sb.run_ok(&["lock"], None);
+    let out = sb.run(&["session-ttl"], None);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_session_helpers_do_not_follow_symlinked_session_file() {
+    use std::os::unix::fs::symlink;
+    let sb = Sandbox::new();
+    sb.seed_vault(&[("example.com", "alice", "Secret!234", "https://example.com")]);
+    fs::remove_file(sb.session_path()).unwrap();
+    let target = sb.dir.path().join("target.txt");
+    fs::write(&target, b"keep-me").unwrap();
+    symlink(&target, sb.session_path()).unwrap();
+
+    let out = sb.run(&["session-ttl"], None);
+    assert!(out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(out.stderr.is_empty());
+    assert_eq!(fs::read(&target).unwrap(), b"keep-me");
+
+    sb.run_ok(&["lock"], None);
+    assert!(!sb.session_path().exists());
+    assert_eq!(fs::read(&target).unwrap(), b"keep-me");
+}
+
+#[cfg(unix)]
+#[test]
+fn bash_prompt_snippet_is_safe_idempotent_and_non_secret() {
+    use std::os::unix::fs::symlink;
+    let sb = Sandbox::new();
+    sb.seed_vault(&[("example.com", "alice", "Secret!234", "https://example.com")]);
+    let bin_dir = sb.dir.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    symlink(BIN, bin_dir.join("wjd")).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let snippet = sb.run_ok(&["shell-init", "bash"], None);
+    assert!(!snippet.contains('\u{1b}'));
+    assert!(snippet.contains("wjd session-ttl"));
+    assert!(snippet.contains("PROMPT_COMMAND"));
+
+    let run_bash = |script: &str| -> Output {
+        Command::new("bash")
+            .arg("--noprofile")
+            .arg("--norc")
+            .arg("-c")
+            .arg(script)
+            .env("PATH", &path)
+            .env("WJD_HOME", sb.wjd_home())
+            .env("HOME", sb.home())
+            .env("NO_COLOR", "1")
+            .env("TERM", "dumb")
+            .env_remove("WJD_VAULT_PATH")
+            .env_remove("WJD_SESSION_PATH")
+            .env_remove("WJD_BACKUP_DIR")
+            .output()
+            .unwrap()
+    };
+
+    let script = "eval \"$(wjd shell-init bash)\"\n\
+                  eval \"$(wjd shell-init bash)\"\n\
+                  _wjd_prompt_update\n\
+                  printf 'TTL=%s\\n' \"$WJD_PROMPT_TTL\"\n\
+                  printf 'PC=%s\\n' \"$PROMPT_COMMAND\"\n\
+                  printf 'PS1=%s\\n' \"$PS1\"\n";
+    let output = run_bash(script);
+    assert!(
+        output.status.success(),
+        "bash failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "prompt hook wrote to stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = stdout_text(&output);
+    assert!(!text.contains('\u{1b}'));
+    assert!(!text.contains(&sb.wjd_home().display().to_string()));
+    assert!(!text.contains("Secret!234"));
+
+    let ttl = text
+        .lines()
+        .find_map(|line| line.strip_prefix("TTL="))
+        .expect("TTL line");
+    assert!(
+        ttl.starts_with(" [wjd ") && ttl.ends_with(']'),
+        "unexpected prompt TTL: {ttl:?}"
+    );
+    let pc = text
+        .lines()
+        .find_map(|line| line.strip_prefix("PC="))
+        .expect("PROMPT_COMMAND line");
+    assert_eq!(
+        pc.matches("_wjd_prompt_update").count(),
+        1,
+        "PROMPT_COMMAND hook duplicated: {pc}"
+    );
+    let ps1 = text
+        .lines()
+        .find_map(|line| line.strip_prefix("PS1="))
+        .expect("PS1 line");
+    assert_eq!(
+        ps1.matches("WJD_PROMPT_TTL").count(),
+        1,
+        "PS1 suffix duplicated: {ps1}"
+    );
+
+    // After locking, the prompt hook clears the timer and stays quiet.
+    sb.run_ok(&["lock"], None);
+    let output = run_bash(
+        "eval \"$(wjd shell-init bash)\"\n\
+         _wjd_prompt_update\n\
+         printf 'TTL=%s\\n' \"$WJD_PROMPT_TTL\"\n",
+    );
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(stdout_text(&output).trim(), "TTL=");
 }

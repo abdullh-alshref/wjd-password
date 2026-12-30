@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>wjd password — offline quick-start guide</title>
+  <link rel="stylesheet" href="guide.css">
+  <script src="guide.js" defer></script>
+</head>
+<body>
+  <header class="hero">
+    <div class="brand">
+      <img src="icons/icon128.png" width="56" height="56" alt="">
+      <div>
+        <p class="eyebrow">Local zero-knowledge password manager</p>
+        <h1>wjd password <span class="version">quick-start guide</span></h1>
+      </div>
+    </div>
+    <p class="lede">
+      Your encrypted vault stays on this computer. This guide is bundled with the app and
+      works completely offline.
+    </p>
+  </header>
+
+  <main>
+    <section class="card" aria-labelledby="quickstart-title">
+      <h2 id="quickstart-title">1. First 60 seconds in the terminal</h2>
+      <ol class="steps">
+        <li>
+          <div class="step-copy">
+            <strong>Create your vault</strong>
+            <code>wjd init</code>
+            <p>Choose a strong master password. It never leaves your machine and cannot be recovered if forgotten.</p>
+          </div>
+          <button type="button" class="copy" data-copy="wjd init">Copy</button>
+        </li>
+        <li>
+          <div class="step-copy">
+            <strong>Add an account and generate a password</strong>
+            <code>wjd add github --gen</code>
+            <p>The generated password is encrypted into the vault and copied to your clipboard when safe.</p>
+          </div>
+          <button type="button" class="copy" data-copy="wjd add github --gen">Copy</button>
+        </li>
+        <li>
+          <div class="step-copy">
+            <strong>Retrieve or fill a password</strong>
+            <code>wjd get github</code>
+            <p>Use <code>--show</code> to print it to the terminal and <code>--field password</code> for scripts.</p>
+          </div>
+          <button type="button" class="copy" data-copy="wjd get github">Copy</button>
+        </li>
+        <li>
+          <div class="step-copy">
+            <strong>Unlock a timed session for the browser bridge</strong>
+            <code>wjd unlock --ttl 5</code>
+            <p>The session expires automatically. Lock it immediately when you finish:</p>
+            <code>wjd lock</code>
+          </div>
+          <button type="button" class="copy" data-copy="wjd unlock --ttl 5">Copy</button>
+        </li>
+        <li>
+          <div class="step-copy">
+            <strong>Check your setup</strong>
+            <code>wjd doctor</code>
+            <p>Verifies vault permissions, cryptography, clipboard support, and browser bridge registration.</p>
+          </div>
+          <button type="button" class="copy" data-copy="wjd doctor">Copy</button>
+        </li>
+      </ol>
+      <p id="copy-status" class="copy-status" role="status" aria-live="polite"></p>
+    </section>
+
+    <section class="card" aria-labelledby="extension-title">
+      <h2 id="extension-title">2. Set up the browser extension</h2>
+      <div class="columns">
+        <div>
+          <h3>Register the native bridge</h3>
+          <p>Run the installer or the built-in command:</p>
+          <div class="command-row">
+            <code>wjd browser install</code>
+            <button type="button" class="copy" data-copy="wjd browser install">Copy</button>
+          </div>
+          <p>This writes local native-messaging manifests for Chrome, Chromium, Edge, Brave, and Firefox.</p>
+        </div>
+        <div>
+          <h3>Load the extension</h3>
+          <p><strong>Chromium browsers:</strong> open <code>chrome://extensions</code>, enable Developer mode, choose <strong>Load unpacked</strong>, and select the printed Chrome build folder.</p>
+          <p><strong>Firefox:</strong> open <code>about:debugging#/runtime/this-firefox</code>, choose <strong>Load Temporary Add-on</strong>, and select <code>manifest.json</code> in the printed Firefox build folder.</p>
+        </div>
+      </div>
+      <p class="note">
+        The extension has a fixed ID and talks only to this computer through the native messaging bridge.
+        It never sends passwords to a website that does not match the saved entry URL.
+      </p>
+    </section>
+
+    <section class="card" aria-labelledby="security-title">
+      <h2 id="security-title">3. Security model</h2>
+      <div class="grid">
+        <article>
+          <h3>Encrypted at rest</h3>
+          <p>Your master password derives keys with Argon2id. Separate subkeys are created with HKDF-SHA256, and the vault is sealed with AES-256-GCM authenticated encryption.</p>
+        </article>
+        <article>
+          <h3>Local only</h3>
+          <p>No cloud sync, telemetry, analytics, remote fonts, or network requests. The vault, sessions, and backups remain on your filesystem with private permissions.</p>
+        </article>
+        <article>
+          <h3>Short-lived access</h3>
+          <p>Timed sessions store only derived keys and an expiry time. Locking or expiry clears the session file. The clipboard auto-clear verifies a digest before erasing anything.</p>
+        </article>
+        <article>
+          <h3>Least privilege bridge</h3>
+          <p>The extension requests only native messaging, active tab access, on-demand scripting, and clipboard write. It has no storage permission and no broad host permissions.</p>
+        </article>
+      </div>
+      <div class="callout">
+        <strong>No recovery backdoor:</strong> if you forget the master password, the vault cannot be decrypted.
+        Keep encrypted backups and your master password in a safe place.
+      </div>
+    </section>
+
+    <section class="card" aria-labelledby="faq-title">
+      <h2 id="faq-title">4. Practical rules and troubleshooting</h2>
+      <details open>
+        <summary>Does the browser extension ever see my master password?</summary>
+        <p>No. You unlock the CLI directly; the extension and native host exchange only session-scoped lookups over local stdin and stdout. Passwords are not sent over the network.</p>
+      </details>
+      <details>
+        <summary>Why did autofill say the native host is unavailable?</summary>
+        <p>Run <code>wjd browser install</code>, reload the extension, then unlock with <code>wjd unlock --ttl 5</code>. Run <code>wjd doctor</code> to confirm the manifests and permissions.</p>
+      </details>
+      <details>
+        <summary>Clipboard copying failed in a headless session</summary>
+        <p>Copying needs a graphical clipboard tool such as <code>wl-copy</code>, <code>xclip</code>, <code>xsel</code>, <code>pbcopy</code>, or Windows PowerShell. Use <code>wjd get &lt;name&gt; --show</code> anywhere.</p>
+      </details>
+      <details>
+        <summary>Where are my vault and backups?</summary>
+        <p>By default under <code>~/.wjd_pass</code> (Windows: <code>%USERPROFILE%\.wjd_pass</code>). Run <code>wjd status</code> or <code>wjd doctor</code> for diagnostics. Backups are encrypted copies created with <code>wjd backup</code>.</p>
+      </details>
+    </section>
+  </main>
+
+  <footer>
+    <p>Offline documentation bundled with wjd password. Run <code>wjd --help</code> for the full command list.</p>
+  </footer>
+</body>
+</html>

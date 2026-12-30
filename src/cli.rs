@@ -4,7 +4,6 @@ use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 
-use chrono::{DateTime, Local};
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -16,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::generator::{
     self, password_strength, strength_bar, PasswordOptions, DEFAULT_LENGTH, DEFAULT_WORDS,
 };
+use crate::guide;
 use crate::native_host;
 use crate::platform;
 use crate::storage::{self, DataPaths, Entry, Vault};
@@ -23,6 +23,12 @@ use crate::ui::{self, Theme, VaultStatus, VERSION};
 
 const DEFAULT_SESSION_MINUTES: u64 = 5;
 const DEFAULT_AUDIT_DAYS: i64 = 90;
+const MAX_ENTRY_NAME_CHARS: usize = 128;
+const MAX_USERNAME_CHARS: usize = 512;
+const MAX_URL_CHARS: usize = 2048;
+const MAX_NOTES_CHARS: usize = 20_000;
+const MAX_TAG_CHARS: usize = 64;
+const MAX_SEPARATOR_CHARS: usize = 8;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,13 +45,17 @@ struct Cli {
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Create a new encrypted vault
-    Init,
+    Init(InitArgs),
     /// Unlock a timed session so commands skip the master prompt
     Unlock(UnlockArgs),
     /// Lock the vault and wipe the active session
     Lock,
     /// Show vault and session status
     Status(StatusArgs),
+    /// Print remaining session seconds (empty when locked) for shell prompts
+    SessionTtl,
+    /// Print an opt-in shell integration snippet (Bash prompt timer)
+    ShellInit(ShellInitArgs),
     /// Check permissions, vault format, clipboard, and browser bridge
     Doctor,
     /// Add or update a credential entry
@@ -77,6 +87,13 @@ enum Commands {
 }
 
 #[derive(Args, Debug)]
+struct InitArgs {
+    /// Do not open the offline quick-start guide after initializing
+    #[arg(long)]
+    no_open: bool,
+}
+
+#[derive(Args, Debug)]
 struct UnlockArgs {
     /// Session lifetime in minutes
     #[arg(short = 't', long = "ttl", value_name = "MINUTES", default_value_t = DEFAULT_SESSION_MINUTES)]
@@ -86,8 +103,23 @@ struct UnlockArgs {
 #[derive(Args, Debug)]
 struct StatusArgs {
     /// Machine-readable JSON output
-    #[arg(long)]
+    #[arg(long, conflicts_with = "compact")]
     json: bool,
+    /// Single-line, path-free status output (no colors)
+    #[arg(long, conflicts_with = "json")]
+    compact: bool,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ShellKind {
+    Bash,
+}
+
+#[derive(Args, Debug)]
+struct ShellInitArgs {
+    /// Shell syntax to emit
+    #[arg(value_enum, default_value = "bash")]
+    shell: ShellKind,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -412,6 +444,127 @@ fn collect_tags(tag: &[String], tags: &Option<String>) -> Vec<String> {
     cleaned
 }
 
+fn validate_entry_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(Error::msg("Service name cannot be empty."));
+    }
+    if trimmed.chars().count() > MAX_ENTRY_NAME_CHARS {
+        return Err(Error::msg(format!(
+            "Service name is too long (maximum {MAX_ENTRY_NAME_CHARS} characters)."
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(Error::msg(
+            "Service name must not contain control characters or newlines.",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_single_line(field: &str, value: &str, max_chars: usize) -> Result<()> {
+    if value.chars().count() > max_chars {
+        return Err(Error::msg(format!(
+            "{field} is too long (maximum {max_chars} characters)."
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(Error::msg(format!(
+            "{field} must not contain control characters or newlines."
+        )));
+    }
+    Ok(())
+}
+
+fn validate_notes(value: &str) -> Result<()> {
+    if value.chars().count() > MAX_NOTES_CHARS {
+        return Err(Error::msg(format!(
+            "Notes are too long (maximum {MAX_NOTES_CHARS} characters)."
+        )));
+    }
+    if value
+        .chars()
+        .any(|ch| ch != '\n' && ch != '\t' && ch.is_control())
+    {
+        return Err(Error::msg(
+            "Notes must not contain control characters other than newlines and tabs.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tags(tags: &[String]) -> Result<()> {
+    for tag in tags {
+        if tag.chars().count() > MAX_TAG_CHARS {
+            return Err(Error::msg(format!(
+                "Tag '{}' is too long (maximum {MAX_TAG_CHARS} characters).",
+                truncate_chars(tag, 24)
+            )));
+        }
+        if tag.chars().any(char::is_control) {
+            return Err(Error::msg(
+                "Tags must not contain control characters or newlines.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let a: Vec<char> = left.chars().take(MAX_ENTRY_NAME_CHARS).collect();
+    let b: Vec<char> = right.chars().take(MAX_ENTRY_NAME_CHARS).collect();
+    let mut previous: Vec<usize> = (0..=b.len()).collect();
+    let mut current = vec![0usize; b.len() + 1];
+    for (i, ca) in a.iter().enumerate() {
+        current[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let substitution = previous[j] + usize::from(ca != cb);
+            current[j + 1] = substitution.min(previous[j + 1] + 1).min(current[j] + 1);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[b.len()]
+}
+
+fn suggest_entry<'a>(
+    name: &str,
+    entries: &'a std::collections::BTreeMap<String, Entry>,
+) -> Option<&'a str> {
+    let needle = name.to_lowercase();
+    let needle_len = needle.chars().count();
+    let threshold = match needle_len {
+        0..=4 => 1,
+        5..=8 => 2,
+        _ => 3,
+    };
+    entries
+        .keys()
+        .filter_map(|candidate| {
+            let lowered = candidate.to_lowercase();
+            let distance = edit_distance(&needle, &lowered);
+            let contains = needle_len >= 3
+                && lowered.chars().count() >= 3
+                && (lowered.contains(&needle) || needle.contains(&lowered));
+            (distance <= threshold || contains).then_some((distance, candidate))
+        })
+        .min_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.to_lowercase().cmp(&right.1.to_lowercase()))
+        })
+        .map(|(_, candidate)| candidate.as_str())
+}
+
+fn missing_entry_error(name: &str, entries: &std::collections::BTreeMap<String, Entry>) -> Error {
+    let mut message = format!("Entry '{name}' not found.");
+    if let Some(suggestion) = suggest_entry(name, entries) {
+        message.push_str(&format!(" Did you mean '{suggestion}'?"));
+    } else if entries.is_empty() {
+        message.push_str(" Add one with: wjd add <name> --gen");
+    }
+    Error::msg(message)
+}
+
 fn is_tty() -> bool {
     io::stdin().is_terminal()
 }
@@ -523,6 +676,16 @@ fn ask_manual_password() -> Result<Zeroizing<String>> {
 
 fn generate_from_options(options: &GenOptions) -> Result<String> {
     if options.passphrase || options.words.is_some() {
+        if options.separator.chars().count() > MAX_SEPARATOR_CHARS {
+            return Err(Error::msg(format!(
+                "Passphrase separator is too long (maximum {MAX_SEPARATOR_CHARS} characters)."
+            )));
+        }
+        if options.separator.chars().any(char::is_control) {
+            return Err(Error::msg(
+                "Passphrase separator must not contain control characters.",
+            ));
+        }
         let words = options.words.unwrap_or(DEFAULT_WORDS);
         generator::generate_passphrase(words, &options.separator, options.capitalize)
     } else {
@@ -549,10 +712,35 @@ fn vault_status(paths: &DataPaths) -> VaultStatus {
     }
 }
 
+fn banner_diagnostics(paths: &DataPaths) -> ui::BannerDiagnostics {
+    let initialized = storage::vault_exists(paths);
+    let format = if initialized {
+        storage::inspect_vault(paths)
+            .map(|info| info.format.label().to_string())
+            .unwrap_or_else(|_| "unreadable".to_string())
+    } else {
+        "not initialized".to_string()
+    };
+    let clipboard = clipboard::backend_label().to_string();
+    let dir_permissions = platform::permission_summary(&paths.data_dir, true);
+    let storage = if initialized {
+        let vault_permissions = platform::permission_summary(&paths.vault_path, false);
+        format!("dir {dir_permissions} · vault {vault_permissions}")
+    } else {
+        format!("dir {dir_permissions} · vault —")
+    };
+    ui::BannerDiagnostics {
+        format,
+        clipboard,
+        storage,
+    }
+}
+
 fn print_banner(paths: &DataPaths) {
     let theme = Theme::stdout();
     let status = vault_status(paths);
-    ui::print_banner(&theme, &status);
+    let diagnostics = banner_diagnostics(paths);
+    ui::print_banner(&theme, &status, &diagnostics);
 }
 
 fn unlock_vault(paths: &DataPaths) -> Result<UnlockedVault> {
@@ -654,16 +842,17 @@ fn truncate_chars(text: &str, width: usize) -> String {
 }
 
 fn format_local_time(time: std::time::SystemTime) -> String {
-    let dt: DateTime<Local> = time.into();
-    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+    storage::fmt_system_time(time)
 }
 
 fn dispatch_cli(command: Commands) -> Result<i32> {
     match command {
-        Commands::Init => cmd_init(),
+        Commands::Init(args) => cmd_init(args),
         Commands::Unlock(args) => cmd_unlock(args),
         Commands::Lock => cmd_lock(),
         Commands::Status(args) => cmd_status(args),
+        Commands::SessionTtl => cmd_session_ttl(),
+        Commands::ShellInit(args) => cmd_shell_init(args),
         Commands::Doctor => cmd_doctor(),
         Commands::Add(args) => cmd_add(args),
         Commands::Get(args) => cmd_get(args),
@@ -777,9 +966,9 @@ fn run_clipboard_clear_command(args: &[String]) -> i32 {
     }
 }
 
-fn cmd_init() -> Result<i32> {
+fn cmd_init(args: InitArgs) -> Result<i32> {
     let paths = DataPaths::from_env();
-    if storage::vault_exists(&paths) {
+    if fs::symlink_metadata(&paths.vault_path).is_ok() {
         return Err(Error::msg(format!(
             "Vault already exists at {}. Refusing to overwrite it.",
             paths.vault_path.display()
@@ -807,6 +996,30 @@ fn cmd_init() -> Result<i32> {
         KdfParams::default().time_cost,
         KdfParams::default().parallelism
     );
+    match guide::show_once(&paths.data_dir, args.no_open) {
+        guide::GuideAction::Opened(path) => {
+            println!(
+                "  {} opened the offline quick-start guide ({})",
+                theme.dim("Guide :"),
+                path.display()
+            );
+        }
+        guide::GuideAction::Printed(path) => {
+            println!(
+                "  {} open this offline guide in your browser: {}",
+                theme.dim("Guide :"),
+                path.display()
+            );
+        }
+        guide::GuideAction::Suppressed => {
+            println!(
+                "  {} skipped (--no-open / WJD_NO_GUIDE); guide is at {}",
+                theme.dim("Guide :"),
+                guide::guide_file_path(&paths.data_dir).display()
+            );
+        }
+        guide::GuideAction::AlreadyShown | guide::GuideAction::Unavailable => {}
+    }
     Ok(0)
 }
 
@@ -832,10 +1045,7 @@ fn cmd_unlock(args: UnlockArgs) -> Result<i32> {
                 let remaining = expires_at.saturating_sub(storage::now_unix());
                 let minutes = remaining / 60;
                 let seconds = remaining % 60;
-                let expiry = DateTime::<Local>::from(
-                    std::time::UNIX_EPOCH + std::time::Duration::from_secs(expires_at),
-                )
-                .format("%H:%M:%S");
+                let expiry = storage::fmt_unix_hms(expires_at);
                 ui::print_ok(
                     &theme,
                     &format!(
@@ -882,6 +1092,17 @@ fn cmd_status(args: StatusArgs) -> Result<i32> {
     let paths = DataPaths::from_env();
     let initialized = storage::vault_exists(&paths);
     let status = vault_status(&paths);
+    if args.compact {
+        // Deliberately path-free, secret-free, and ANSI-free for shell prompts
+        // and scripts. Only the remaining TTL is exposed when unlocked.
+        let line = match &status {
+            VaultStatus::Unlocked { remaining_secs } => format!("unlocked {remaining_secs}"),
+            VaultStatus::Locked => "locked".to_string(),
+            VaultStatus::NotInitialized => "not_initialized".to_string(),
+        };
+        let _ = writeln!(io::stdout().lock(), "{line}");
+        return Ok(0);
+    }
     let remaining = match &status {
         VaultStatus::Unlocked { remaining_secs } => *remaining_secs,
         _ => 0,
@@ -982,6 +1203,33 @@ fn cmd_status(args: StatusArgs) -> Result<i32> {
     Ok(0)
 }
 
+fn cmd_session_ttl() -> Result<i32> {
+    // Fast, non-secret prompt helper: reads only the session file, never the
+    // vault, never prompts, never writes to stderr, and prints nothing unless
+    // a valid unexpired session is active.
+    let paths = DataPaths::from_env();
+    if storage::vault_exists(&paths) {
+        if let Ok(Some(session)) = storage::get_active_session(&paths) {
+            let remaining = session.remaining_seconds();
+            if remaining > 0 {
+                let _ = writeln!(io::stdout().lock(), "{remaining}");
+            }
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_shell_init(args: ShellInitArgs) -> Result<i32> {
+    match args.shell {
+        ShellKind::Bash => {
+            let mut out = io::stdout().lock();
+            out.write_all(include_str!("../shell/wjd-prompt.bash").as_bytes())?;
+            out.flush()?;
+        }
+    }
+    Ok(0)
+}
+
 fn cmd_doctor() -> Result<i32> {
     let paths = DataPaths::from_env();
     let theme = Theme::stdout();
@@ -1003,8 +1251,16 @@ fn cmd_doctor() -> Result<i32> {
     };
 
     // Data directory permissions.
-    if paths.data_dir.exists() {
-        if let Some(mode) = platform::mode_bits(&paths.data_dir) {
+    if paths.data_dir.exists() || fs::symlink_metadata(&paths.data_dir).is_ok() {
+        let is_symlink = fs::symlink_metadata(&paths.data_dir)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            report_issue(format!(
+                "Data directory {} is a symbolic link; refusing to trust it.",
+                paths.data_dir.display()
+            ));
+        } else if let Some(mode) = platform::mode_bits(&paths.data_dir) {
             if mode & 0o077 != 0 {
                 report_issue(format!(
                     "Data directory {} is too open (mode {:04o}); expected 0700.",
@@ -1019,10 +1275,18 @@ fn cmd_doctor() -> Result<i32> {
                 ));
             }
         } else {
-            report_ok(format!(
-                "Data directory {} exists.",
-                paths.data_dir.display()
-            ));
+            let summary = platform::permission_summary(&paths.data_dir, true);
+            if summary.contains('!') || summary == "ACL unchecked" {
+                report_issue(format!(
+                    "Data directory {} permissions need review: {summary}.",
+                    paths.data_dir.display()
+                ));
+            } else {
+                report_ok(format!(
+                    "Data directory {} permissions: {summary}.",
+                    paths.data_dir.display()
+                ));
+            }
         }
     } else {
         println!(
@@ -1034,8 +1298,16 @@ fn cmd_doctor() -> Result<i32> {
 
     // Vault integrity and permissions.
     let mut header = None;
-    if paths.vault_path.exists() {
-        if let Some(mode) = platform::mode_bits(&paths.vault_path) {
+    if fs::symlink_metadata(&paths.vault_path).is_ok() {
+        let vault_symlink = fs::symlink_metadata(&paths.vault_path)
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if vault_symlink {
+            report_issue(format!(
+                "Vault path {} is a symbolic link; refusing to follow it.",
+                paths.vault_path.display()
+            ));
+        } else if let Some(mode) = platform::mode_bits(&paths.vault_path) {
             if mode & 0o077 != 0 {
                 report_issue(format!(
                     "Vault file {} is too open (mode {:04o}); expected 0600.",
@@ -1050,41 +1322,55 @@ fn cmd_doctor() -> Result<i32> {
                 ));
             }
         } else {
-            report_ok(format!("Vault file exists: {}", paths.vault_path.display()));
-        }
-        match fs::read(&paths.vault_path)
-            .map_err(Error::from)
-            .and_then(|blob| Ok(crypto::inspect_blob(&blob)?))
-        {
-            Ok(info) => {
-                header = Some(info);
-                if info.format == crypto::VaultFormat::LegacyV1 {
-                    report_warn(
-                        "Vault uses legacy WJD1 format; the next unlock upgrades it to WJD2."
-                            .to_string(),
-                    );
-                } else {
-                    report_ok("Vault header is valid (WJD2).".to_string());
-                }
-                if info.params.memory_kib >= 65_536
-                    && info.params.time_cost >= 2
-                    && info.params.parallelism >= 1
-                {
-                    report_ok(format!(
-                        "KDF parameters: Argon2id m={} KiB, t={}, p={}.",
-                        info.params.memory_kib, info.params.time_cost, info.params.parallelism
-                    ));
-                } else {
-                    report_issue(format!(
-                        "KDF parameters are below recommended strength (m={} KiB, t={}, p={}). Use 'wjd rekey' to upgrade.",
-                        info.params.memory_kib,
-                        info.params.time_cost,
-                        info.params.parallelism
-                    ));
-                }
+            let summary = platform::permission_summary(&paths.vault_path, false);
+            if summary.contains('!') || summary == "ACL unchecked" {
+                report_issue(format!(
+                    "Vault file {} permissions need review: {summary}.",
+                    paths.vault_path.display()
+                ));
+            } else {
+                report_ok(format!(
+                    "Vault file {} permissions: {summary}.",
+                    paths.vault_path.display()
+                ));
             }
-            Err(err) => {
-                report_issue(format!("Vault header is invalid: {err}"));
+        }
+        if vault_symlink {
+            report_issue(
+                "Vault header could not be inspected because the path is a symlink.".to_string(),
+            );
+        } else {
+            match storage::inspect_vault(&paths) {
+                Ok(info) => {
+                    header = Some(info);
+                    if info.format == crypto::VaultFormat::LegacyV1 {
+                        report_warn(
+                            "Vault uses legacy WJD1 format; the next unlock upgrades it to WJD2."
+                                .to_string(),
+                        );
+                    } else {
+                        report_ok("Vault header is valid (WJD2).".to_string());
+                    }
+                    if info.params.memory_kib >= 65_536
+                        && info.params.time_cost >= 2
+                        && info.params.parallelism >= 1
+                    {
+                        report_ok(format!(
+                            "KDF parameters: Argon2id m={} KiB, t={}, p={}.",
+                            info.params.memory_kib, info.params.time_cost, info.params.parallelism
+                        ));
+                    } else {
+                        report_issue(format!(
+                            "KDF parameters are below recommended strength (m={} KiB, t={}, p={}). Use 'wjd rekey' to upgrade.",
+                            info.params.memory_kib,
+                            info.params.time_cost,
+                            info.params.parallelism
+                        ));
+                    }
+                }
+                Err(err) => {
+                    report_issue(format!("Vault header is invalid: {err}"));
+                }
             }
         }
     } else {
@@ -1092,6 +1378,12 @@ fn cmd_doctor() -> Result<i32> {
     }
 
     // Session hygiene.
+    if fs::symlink_metadata(&paths.session_path)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        report_issue("Session file is a symbolic link; refusing to use it.".to_string());
+    }
     match storage::get_active_session(&paths) {
         Ok(Some(session)) => {
             if let Some(mode) = platform::mode_bits(&paths.session_path) {
@@ -1131,8 +1423,11 @@ fn cmd_doctor() -> Result<i32> {
     }
 
     // Clipboard backend (warn only; headless hosts are normal).
-    if clipboard::clipboard_available() {
-        report_ok("Clipboard backend is available; auto-clear is scheduled per copy.".to_string());
+    let clipboard_backend = clipboard::backend_label();
+    if clipboard_backend != "unavailable" {
+        report_ok(format!(
+            "Clipboard backend '{clipboard_backend}' is available; digest-verified auto-clear is scheduled per copy."
+        ));
     } else {
         report_warn(
             "Clipboard backend is unavailable in this environment; use 'wjd get <name> --show'."
@@ -1206,10 +1501,7 @@ fn cmd_doctor() -> Result<i32> {
 
 fn cmd_add(args: AddArgs) -> Result<i32> {
     let paths = DataPaths::from_env();
-    let name = args.name.trim().to_string();
-    if name.is_empty() {
-        return Err(Error::msg("Service name cannot be empty."));
-    }
+    let name = validate_entry_name(&args.name)?;
     let mut unlocked = unlock_vault(&paths)?;
     let theme = Theme::stdout();
     let exists = unlocked.vault.entries.contains_key(&name);
@@ -1260,6 +1552,10 @@ fn cmd_add(args: AddArgs) -> Result<i32> {
     } else {
         Vec::new()
     };
+    validate_single_line("Username", &username, MAX_USERNAME_CHARS)?;
+    validate_single_line("URL", &url, MAX_URL_CHARS)?;
+    validate_notes(&notes)?;
+    validate_tags(&tags)?;
 
     let (password, password_changed) = if args.keep_password && exists {
         let existing_password = unlocked
@@ -1349,9 +1645,10 @@ fn cmd_add(args: AddArgs) -> Result<i32> {
 
 fn cmd_get(args: GetArgs) -> Result<i32> {
     let paths = DataPaths::from_env();
+    let name = validate_entry_name(&args.name)?;
     let unlocked = unlock_vault(&paths)?;
-    let Some(entry) = unlocked.vault.entries.get(&args.name) else {
-        return Err(Error::msg(format!("Entry '{}' not found.", args.name)));
+    let Some(entry) = unlocked.vault.entries.get(&name) else {
+        return Err(missing_entry_error(&name, &unlocked.vault.entries));
     };
 
     if let Some(field) = &args.field {
@@ -1368,7 +1665,7 @@ fn cmd_get(args: GetArgs) -> Result<i32> {
     }
 
     let theme = Theme::stdout();
-    println!("{}", theme.bold(&args.name));
+    println!("{}", theme.bold(&name));
     println!(
         "  {} {}",
         theme.dim("Username :"),
@@ -1607,23 +1904,27 @@ fn cmd_list(args: ListArgs) -> Result<i32> {
 
 fn cmd_edit(args: EditArgs) -> Result<i32> {
     let paths = DataPaths::from_env();
+    let name = validate_entry_name(&args.name)?;
     let mut unlocked = unlock_vault(&paths)?;
     let theme = Theme::stdout();
-    if !unlocked.vault.entries.contains_key(&args.name) {
-        return Err(Error::msg(format!("Entry '{}' not found.", args.name)));
+    if !unlocked.vault.entries.contains_key(&name) {
+        return Err(missing_entry_error(&name, &unlocked.vault.entries));
     }
 
     let mut changed = false;
     let mut metadata_updates: Vec<EntryUpdate> = Vec::new();
     if let Some(username) = args.username.clone() {
+        validate_single_line("Username", &username, MAX_USERNAME_CHARS)?;
         metadata_updates.push(Box::new(move |entry| entry.username = username));
         changed = true;
     }
     if let Some(url) = args.url.clone() {
+        validate_single_line("URL", &url, MAX_URL_CHARS)?;
         metadata_updates.push(Box::new(move |entry| entry.url = url));
         changed = true;
     }
     if let Some(notes) = args.notes.clone() {
+        validate_notes(&notes)?;
         metadata_updates.push(Box::new(move |entry| entry.notes = notes));
         changed = true;
     }
@@ -1632,6 +1933,7 @@ fn cmd_edit(args: EditArgs) -> Result<i32> {
         changed = true;
     } else if has_tag_args(&args.tag, &args.tags, false) {
         let tags = collect_tags(&args.tag, &args.tags);
+        validate_tags(&tags)?;
         metadata_updates.push(Box::new(move |entry| entry.tags = tags));
         changed = true;
     }
@@ -1645,7 +1947,13 @@ fn cmd_edit(args: EditArgs) -> Result<i32> {
         } else {
             Zeroizing::new(generate_from_options(&args.generator)?)
         };
-        if *password != unlocked.vault.entries[&args.name].password {
+        let existing_password = unlocked
+            .vault
+            .entries
+            .get(&name)
+            .map(|entry| entry.password.as_str())
+            .unwrap_or("");
+        if password.as_str() != existing_password {
             new_password = Some(password);
             changed = true;
         }
@@ -1660,11 +1968,11 @@ fn cmd_edit(args: EditArgs) -> Result<i32> {
     let now = storage::now_iso();
     let password_changed = new_password.is_some();
     {
-        let entry = unlocked
-            .vault
-            .entries
-            .get_mut(&args.name)
-            .expect("entry existence checked above");
+        let Some(entry) = unlocked.vault.entries.get_mut(&name) else {
+            return Err(Error::msg(
+                "Entry disappeared before the update could be saved.",
+            ));
+        };
         for update in metadata_updates {
             update(entry);
         }
@@ -1678,10 +1986,9 @@ fn cmd_edit(args: EditArgs) -> Result<i32> {
         entry.normalize(&now);
     }
     unlocked.save(&paths)?;
-    ui::print_ok(&theme, &format!("Updated {}", theme.bold(&args.name)));
+    ui::print_ok(&theme, &format!("Updated {}", theme.bold(&name)));
 
-    if password_changed {
-        let password = new_password.as_ref().expect("checked above");
+    if let Some(password) = new_password.as_ref() {
         print_strength(&theme, password);
         if args.no_copy {
             println!("  {} {}", theme.dim("Password:"), theme.bold(password));
@@ -1702,24 +2009,28 @@ fn cmd_edit(args: EditArgs) -> Result<i32> {
                 }
             }
         }
+    } else if password_changed {
+        // Defensive: password_changed implies new_password is Some above.
+        return Err(Error::msg("Password update state was inconsistent."));
     }
     Ok(0)
 }
 
 fn cmd_rm(args: RmArgs) -> Result<i32> {
     let paths = DataPaths::from_env();
+    let name = validate_entry_name(&args.name)?;
     let mut unlocked = unlock_vault(&paths)?;
     let theme = Theme::stdout();
-    if !unlocked.vault.entries.contains_key(&args.name) {
-        return Err(Error::msg(format!("Entry '{}' not found.", args.name)));
+    if !unlocked.vault.entries.contains_key(&name) {
+        return Err(missing_entry_error(&name, &unlocked.vault.entries));
     }
-    if !args.yes && !confirm(&format!("Delete '{}'?", args.name), false)? {
+    if !args.yes && !confirm(&format!("Delete '{name}'?"), false)? {
         println!("{}", theme.dim("Cancelled."));
         return Ok(1);
     }
-    unlocked.vault.entries.remove(&args.name);
+    unlocked.vault.entries.remove(&name);
     unlocked.save(&paths)?;
-    ui::print_ok(&theme, &format!("Removed {}", theme.bold(&args.name)));
+    ui::print_ok(&theme, &format!("Removed {}", theme.bold(&name)));
     Ok(0)
 }
 

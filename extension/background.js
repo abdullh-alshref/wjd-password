@@ -11,7 +11,53 @@ const MIN_CLIPBOARD_CLEAR_MS = 1000;
 const MAX_CLIPBOARD_CLEAR_MS = 120000;
 const MAX_SERVICE_LEN = 256;
 
+const NATIVE_SCHEMAS = Object.freeze({
+  status: ["cmd"],
+  list: ["cmd"],
+  get: ["cmd", "service"],
+  schedule_clipboard_clear: ["cmd", "digest", "delay_secs"]
+});
+
+const MESSAGE_SCHEMAS = Object.freeze({
+  wjdStatus: [],
+  wjdList: [],
+  wjdGet: ["service"],
+  wjdAutofill: ["service", "tabId"],
+  wjdScheduleClipboardClear: ["digest", "delayMs"]
+});
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function hasOnlyFields(message, allowedFields) {
+  return Object.keys(message).every(
+    (key) => key === "type" || allowedFields.includes(key)
+  );
+}
+
+function hasOwn(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
 function nativeRequest(message) {
+  if (!isPlainObject(message) || typeof message.cmd !== "string") {
+    return Promise.resolve({
+      ok: false,
+      code: "invalid_request",
+      message: "Invalid native request."
+    });
+  }
+  const allowed = hasOwn(NATIVE_SCHEMAS, message.cmd)
+    ? NATIVE_SCHEMAS[message.cmd]
+    : null;
+  if (!allowed || !Object.keys(message).every((key) => allowed.includes(key))) {
+    return Promise.resolve({
+      ok: false,
+      code: "invalid_request",
+      message: "Invalid native request."
+    });
+  }
   if (typeof WJDBrowser === "undefined") {
     return Promise.resolve({
       ok: false,
@@ -21,7 +67,7 @@ function nativeRequest(message) {
   }
   return WJDBrowser.sendNativeMessage(NATIVE_HOST, message)
     .then((response) => {
-      if (!response || typeof response !== "object") {
+      if (!isPlainObject(response)) {
         return {
           ok: false,
           code: "native_error",
@@ -39,18 +85,38 @@ function nativeRequest(message) {
 }
 
 function cleanService(value) {
-  return typeof value === "string" ? value.trim().slice(0, MAX_SERVICE_LEN) : "";
+  if (typeof value !== "string") {
+    return "";
+  }
+  const trimmed = value.trim();
+  if (
+    trimmed.length > MAX_SERVICE_LEN ||
+    /[\u0000-\u001f\u007f]/.test(trimmed)
+  ) {
+    return "";
+  }
+  return trimmed;
 }
 
-function wipePassword(object) {
+function wipePassword(object, visited) {
   if (!object || typeof object !== "object") {
     return;
   }
+  const seen = visited || new Set();
+  if (seen.has(object)) {
+    return;
+  }
+  seen.add(object);
   if (typeof object.password === "string") {
     object.password = "";
   }
   if (typeof object.digest === "string") {
     object.digest = "";
+  }
+  for (const value of Object.values(object)) {
+    if (value && typeof value === "object") {
+      wipePassword(value, seen);
+    }
   }
 }
 
@@ -93,9 +159,9 @@ function sendTabMessage(tabId, payload) {
       message: "Extension compatibility layer is unavailable."
     });
   }
-  return WJDBrowser.sendTabMessage(tabId, payload)
+  return WJDBrowser.sendTabMessage(tabId, payload, { frameId: 0 })
     .then((response) =>
-      response && typeof response === "object"
+      isPlainObject(response)
         ? response
         : { ok: false, code: "no_response", message: "No response from page." }
     )
@@ -122,7 +188,9 @@ async function tabUrl(tabId) {
   }
   try {
     const tab = await WJDBrowser.getTab(tabId);
-    return tab && typeof tab.url === "string" ? tab.url : "";
+    return tab && tab.active === true && typeof tab.url === "string"
+      ? tab.url
+      : "";
   } catch (error) {
     return "";
   }
@@ -150,7 +218,7 @@ async function autofill(tabId, service) {
   if (!result || !result.ok) {
     return result || { ok: false, code: "native_error", message: "No response from native host." };
   }
-  const entry = result.entry && typeof result.entry === "object" ? result.entry : {};
+  const entry = isPlainObject(result.entry) ? result.entry : {};
   const username = typeof entry.username === "string" ? entry.username : "";
   let password = typeof entry.password === "string" ? entry.password : "";
   try {
@@ -231,50 +299,152 @@ function scheduleClipboardClear(digest, delayMs) {
   });
 }
 
-const runtimeApi = WJDBrowser && WJDBrowser.api ? WJDBrowser.api : null;
+const runtimeApi =
+  typeof WJDBrowser !== "undefined" && WJDBrowser.api ? WJDBrowser.api : null;
 
 function isExtensionPageSender(sender) {
-  if (!sender || typeof sender !== "object" || sender.tab) {
+  if (!isPlainObject(sender) || sender.tab) {
     return false;
   }
   const runtimeId = runtimeApi && runtimeApi.runtime && runtimeApi.runtime.id;
-  return Boolean(runtimeId && sender.id === runtimeId);
+  if (!runtimeId || sender.id !== runtimeId) {
+    return false;
+  }
+  if (
+    typeof runtimeApi.runtime.getURL === "function" &&
+    typeof sender.url === "string"
+  ) {
+    const baseUrl = runtimeApi.runtime.getURL("");
+    if (baseUrl && !sender.url.startsWith(baseUrl)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function openGuideTab() {
+  if (
+    typeof WJDBrowser === "undefined" ||
+    typeof WJDBrowser.runtimeUrl !== "function" ||
+    typeof WJDBrowser.createTab !== "function"
+  ) {
+    return;
+  }
+  const url = WJDBrowser.runtimeUrl("guide.html");
+  if (
+    typeof url !== "string" ||
+    !url.endsWith("/guide.html") ||
+    !(
+      url.startsWith("chrome-extension://") ||
+      url.startsWith("moz-extension://") ||
+      url.startsWith("safari-web-extension://")
+    )
+  ) {
+    return;
+  }
+  WJDBrowser.createTab(url).catch(() => {});
+}
+
+if (
+  typeof WJDBrowser !== "undefined" &&
+  typeof WJDBrowser.onInstalled === "function"
+) {
+  WJDBrowser.onInstalled((details) => {
+    if (details && details.reason === "install") {
+      openGuideTab();
+    }
+  });
 }
 
 if (runtimeApi && runtimeApi.runtime && runtimeApi.runtime.onMessage) {
   runtimeApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (!message || typeof message !== "object") {
+    if (!isPlainObject(message)) {
       return false;
     }
     if (!isExtensionPageSender(sender)) {
       wipePassword(message);
       return false;
     }
-    if (message.type === "wjdStatus") {
+    const type = typeof message.type === "string" ? message.type : "";
+    const allowedFields = hasOwn(MESSAGE_SCHEMAS, type)
+      ? MESSAGE_SCHEMAS[type]
+      : null;
+    if (!allowedFields) {
+      wipePassword(message);
+      return false;
+    }
+    if (!hasOnlyFields(message, allowedFields)) {
+      wipePassword(message);
+      sendResponse({
+        ok: false,
+        code: "invalid_request",
+        message: "Malformed request."
+      });
+      return false;
+    }
+    if (type === "wjdStatus") {
       nativeRequest({ cmd: "status" }).then(sendResponse);
       return true;
     }
-    if (message.type === "wjdList") {
+    if (type === "wjdList") {
       nativeRequest({ cmd: "list" }).then(sendResponse);
       return true;
     }
-    if (message.type === "wjdGet") {
+    if (type === "wjdGet") {
       const service = cleanService(message.service);
-      if (!service) {
-        sendResponse({ ok: false, code: "invalid_request", message: "Missing service name." });
+      if (typeof message.service !== "string" || !service) {
+        wipePassword(message);
+        sendResponse({
+          ok: false,
+          code: "invalid_request",
+          message: "Invalid service name."
+        });
         return false;
       }
-      nativeRequest({ cmd: "get", service }).then(sendResponse);
-      return true;
-    }
-    if (message.type === "wjdAutofill") {
-      autofill(message.tabId, message.service)
+      nativeRequest({ cmd: "get", service })
         .then((response) => {
-          message.service = "";
-          sendResponse(response);
+          try {
+            sendResponse(response);
+          } finally {
+            wipePassword(response);
+            message.service = "";
+          }
         })
         .catch(() => {
           message.service = "";
+          sendResponse({
+            ok: false,
+            code: "native_error",
+            message: "Could not read entry."
+          });
+        });
+      return true;
+    }
+    if (type === "wjdAutofill") {
+      const service = cleanService(message.service);
+      const tabId = message.tabId;
+      if (
+        typeof message.service !== "string" ||
+        !service ||
+        !Number.isInteger(tabId) ||
+        tabId < 0
+      ) {
+        wipePassword(message);
+        sendResponse({
+          ok: false,
+          code: "invalid_request",
+          message: "Malformed autofill request."
+        });
+        return false;
+      }
+      message.service = "";
+      autofill(tabId, service)
+        .then((response) => {
+          message.tabId = -1;
+          sendResponse(response);
+        })
+        .catch(() => {
+          message.tabId = -1;
           sendResponse({
             ok: false,
             code: "autofill_error",
@@ -283,14 +453,31 @@ if (runtimeApi && runtimeApi.runtime && runtimeApi.runtime.onMessage) {
         });
       return true;
     }
-    if (message.type === "wjdScheduleClipboardClear") {
-      scheduleClipboardClear(message.digest, message.delayMs)
+    if (type === "wjdScheduleClipboardClear") {
+      if (
+        typeof message.digest !== "string" ||
+        !/^[0-9a-f]{64}$/i.test(message.digest) ||
+        (message.delayMs !== undefined &&
+          (typeof message.delayMs !== "number" ||
+            !Number.isFinite(message.delayMs) ||
+            message.delayMs < 0))
+      ) {
+        wipePassword(message);
+        sendResponse({
+          ok: false,
+          code: "invalid_request",
+          message: "Invalid clipboard clear request."
+        });
+        return false;
+      }
+      const digest = message.digest;
+      const delayMs = message.delayMs;
+      message.digest = "";
+      scheduleClipboardClear(digest, delayMs)
         .then((response) => {
-          message.digest = "";
           sendResponse(response);
         })
         .catch(() => {
-          message.digest = "";
           sendResponse({
             ok: false,
             code: "clipboard_error",

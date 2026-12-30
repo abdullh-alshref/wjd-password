@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "wjd password",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Local zero-knowledge password manager bridge for the encrypted wjd vault.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArjfV/MGCb5xHCHvrN3ldosV/gwtEshwfSbUoQ9LrmnRG/bwd8UqRl3LhDD2Kace0i1n/6G3y3XCI0crcNyqXB57sHFcbLdeq9abwGFjEpR7qVuIHGv8jZf8H2scuY14HV3alr87WkyNquffxI/5+H0xzaf2BRRddN3ePqZhfh+mbTpvNdPs21S8iiDPTfgyhtcTwRO1WzMaOOO93aQvuYkVGO42rVf/C9WCc2FtlruI9ASIvE+OmdxDs/MKs1uvkTiZ4OlcLWYBACsF8ONGefkvo/rR2g9gfQeStxilNgPbc4SAs71HFIXoWQwhv2g6zqKfqdo4A3837gIHA8z6E7QIDAQAB",
   "permissions": [
@@ -13,11 +13,23 @@
   "background": {
     "service_worker": "background.js"
   },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
   "action": {
     "default_title": "wjd password",
-    "default_popup": "popup.html"
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
   },
   "content_security_policy": {
-    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'none'; img-src 'self' data:; style-src 'self'; font-src 'self'"
+    "extension_pages": "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; connect-src 'none'; img-src 'self'; style-src 'self'; font-src 'self'"
   }
 }

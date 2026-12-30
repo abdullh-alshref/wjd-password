@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (for example v0.5.1)"
+        description: "Release tag to publish (for example v0.6.0)"
         required: true
         type: string
 
@@ -42,6 +42,11 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
       - name: Build optimized release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
@@ -53,16 +58,33 @@ jobs:
           mkdir -p dist
           tar -czf "dist/wjd-${{ matrix.target }}.tar.gz" \
             -C "target/${{ matrix.target }}/release" wjd
+          members="$(tar -tzf "dist/wjd-${{ matrix.target }}.tar.gz")"
+          if [ "$members" != "wjd" ]; then
+            echo "Unexpected binary archive members: $members" >&2
+            exit 1
+          fi
 
       - name: Package release binary (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Path dist -Force | Out-Null
+          $Archive = "dist/wjd-${{ matrix.target }}.zip"
           Compress-Archive `
             -Path "target/${{ matrix.target }}/release/wjd.exe" `
-            -DestinationPath "dist/wjd-${{ matrix.target }}.zip" `
+            -DestinationPath $Archive `
             -CompressionLevel Optimal
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $Zip = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $Archive))
+          try {
+            $Names = @($Zip.Entries | ForEach-Object { $_.FullName })
+            if ($Names.Count -ne 1 -or $Names[0] -ne "wjd.exe") {
+              throw "Unexpected Windows archive entries: $($Names -join ', ')"
+            }
+          } finally {
+            $Zip.Dispose()
+          }
 
       - name: Upload release binary artifact
         uses: actions/upload-artifact@v4
@@ -74,22 +96,69 @@ jobs:
   extensions:
     name: Package browser extensions
     runs-on: ubuntu-latest
+    needs: build
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Download Linux release binary artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: wjd-x86_64-unknown-linux-gnu
+          path: artifacts
 
-      - name: Build Chromium and Firefox extension folders
+      - name: Build Chromium and Firefox extension folders locally
+        shell: bash
         run: |
           set -euo pipefail
-          cargo run --release --locked -- browser build --output dist/extensions
-          mkdir -p dist
-          (cd dist/extensions/chrome && zip -qr ../../wjd-extension-chromium.zip .)
-          (cd dist/extensions/firefox && zip -qr ../../wjd-extension-firefox.zip .)
-          unzip -l dist/wjd-extension-chromium.zip
-          unzip -l dist/wjd-extension-firefox.zip
+          mkdir -p dist/extensions
+          tar -xzf artifacts/wjd-x86_64-unknown-linux-gnu.tar.gz -C dist/extensions
+          chmod 0755 dist/extensions/wjd
+          ./dist/extensions/wjd browser build --output dist/extensions/built
+
+          for browser in chrome firefox; do
+            for asset in \
+              manifest.json \
+              compat.js \
+              background.js \
+              content.js \
+              popup.html \
+              popup.css \
+              popup.js \
+              guide.html \
+              guide.css \
+              guide.js \
+              icons/icon.svg \
+              icons/icon16.png \
+              icons/icon32.png \
+              icons/icon48.png \
+              icons/icon128.png; do
+              if [ ! -f "dist/extensions/built/$browser/$asset" ]; then
+                echo "Missing $browser extension asset: $asset" >&2
+                exit 1
+              fi
+            done
+            if grep -Eq 'https?://|@import|url\(|data:|<script>|style=|onclick=' \
+              "dist/extensions/built/$browser/guide.html" \
+              "dist/extensions/built/$browser/guide.css" \
+              "dist/extensions/built/$browser/guide.js"; then
+              echo "Offline guide contains a forbidden external or inline pattern ($browser)" >&2
+              exit 1
+            fi
+          done
+
+          (cd dist/extensions/built/chrome && zip -qr ../../../wjd-extension-chromium.zip .)
+          (cd dist/extensions/built/firefox && zip -qr ../../../wjd-extension-firefox.zip .)
+
+          for archive in chromium firefox; do
+            for required in manifest.json guide.html guide.css guide.js icons/icon128.png; do
+              if ! unzip -Z1 "dist/wjd-extension-$archive.zip" | grep -Eq "^(\./)?$required$"; then
+                echo "Published $archive extension is missing $required" >&2
+                exit 1
+              fi
+            done
+            unzip -l "dist/wjd-extension-$archive.zip"
+          done
 
       - name: Upload browser extension artifacts
         uses: actions/upload-artifact@v4
@@ -107,20 +176,18 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Collect assets and generate SHA-256 checksums
+      - name: Collect assets, verify archives, and generate SHA-256 checksums
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist
           find artifacts -type f \( -name 'wjd-*.tar.gz' -o -name 'wjd-*.zip' \) -exec cp {} dist/ \;
+
           for asset in \
             wjd-x86_64-unknown-linux-gnu.tar.gz \
             wjd-x86_64-pc-windows-msvc.zip \
@@ -133,11 +200,43 @@ jobs:
               exit 1
             fi
           done
+
+          # Binary archives must contain exactly the expected regular binary.
+          for target in x86_64-unknown-linux-gnu x86_64-apple-darwin aarch64-apple-darwin; do
+            archive="dist/wjd-$target.tar.gz"
+            members="$(tar -tzf "$archive")"
+            if [ "$members" != "wjd" ]; then
+              echo "Unexpected members in $archive: $members" >&2
+              exit 1
+            fi
+            if ! tar -tvzf "$archive" | awk '$1 !~ /^-/ { exit 1 }'; then
+              echo "Non-regular member in $archive" >&2
+              exit 1
+            fi
+          done
+
+          windows_entries="$(unzip -Z1 dist/wjd-x86_64-pc-windows-msvc.zip)"
+          if [ "$windows_entries" != "wjd.exe" ]; then
+            echo "Unexpected entries in Windows archive: $windows_entries" >&2
+            exit 1
+          fi
+
+          for archive in chromium firefox; do
+            zip_path="dist/wjd-extension-$archive.zip"
+            for required in manifest.json guide.html guide.css guide.js icons/icon128.png; do
+              if ! unzip -Z1 "$zip_path" | grep -Eq "^(\./)?$required$"; then
+                echo "Extension zip $zip_path is missing $required" >&2
+                exit 1
+              fi
+            done
+          done
+
           (
             cd dist
             sha256sum wjd-*.tar.gz wjd-*.zip > checksums.txt
+            sha256sum -c checksums.txt
+            cat checksums.txt
           )
-          cat dist/checksums.txt
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -145,4 +244,5 @@ jobs:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: dist/*

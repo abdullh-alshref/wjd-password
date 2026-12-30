@@ -1,12 +1,11 @@
 # wjd password — one-command installer for Windows (PowerShell 5.1+).
 #
-# Downloads a prebuilt release binary and browser extension packages from
-# GitHub, verifies their SHA-256 checksums, installs everything per-user
-# (never needs Administrator rights), updates the user PATH idempotently, and
-# registers the browser native messaging host.
-#
-# Prebuilt releases require no Rust/Cargo/Python/build tools. Inside a source
-# checkout, --from-source (or a missing release binary) builds with Cargo.
+# Downloads only checksums.txt and the prebuilt release binary archive from
+# GitHub, verifies SHA-256 before safe extraction, installs per-user (never
+# needs Administrator rights), builds both browser extensions locally from the
+# verified binary, updates the user and current-session PATH idempotently,
+# registers the browser native messaging host, and opens the offline
+# onboarding guide once on a fresh install.
 
 $ErrorActionPreference = "Stop"
 
@@ -19,39 +18,50 @@ if ([string]::IsNullOrWhiteSpace($LocalAppData)) {
 }
 
 $FromSource = $false
+$NoOpen = $false
 $InstallDir = Join-Path $LocalAppData "wjd-password\bin"
 $ExtensionDir = Join-Path $LocalAppData "wjd-password\extension"
+$DataDir = if ([string]::IsNullOrWhiteSpace($env:WJD_HOME)) {
+    Join-Path $env:USERPROFILE ".wjd_pass"
+} else {
+    $env:WJD_HOME
+}
 
 $script:TmpDir = $null
 $script:SourceBinary = $null
 $script:StagedBinary = $null
-$script:ExtractedRoot = $null
-$script:ExtensionReady = $false
 $script:ResolvedBinary = $null
 $script:PrepareResult = 0
 $script:LastDownloadError = ""
 
 function Show-Usage {
     @"
-Usage: install.ps1 [-FromSource] [-InstallDir <dir>] [-ExtensionDir <dir>] [--help]
+Usage: install.ps1 [-FromSource] [-NoOpen] [-InstallDir <dir>] [-ExtensionDir <dir>] [--help]
 
 Installs the latest wjd release without Rust, Cargo, Python, build tools, or
 Administrator rights:
   binary    -> %LOCALAPPDATA%\wjd-password\bin\wjd.exe
   extension -> %LOCALAPPDATA%\wjd-password\extension\{chrome,firefox}
 
-Every downloaded asset is verified against the release's SHA-256 checksums.txt
-before anything is extracted or installed.
+Only checksums.txt and the prebuilt binary archive are downloaded. Every
+downloaded asset is verified against the release's SHA-256 checksums.txt
+before safe extraction, and the verified binary builds both extensions
+locally. The offline quick-start guide opens once on a fresh install.
 
 Options:
   --from-source, -FromSource      Build from the local source checkout with
                                   Cargo instead of downloading a release
                                   (respects CARGO_TARGET_DIR).
+  --no-open, -NoOpen              Do not open the offline guide.
   -InstallDir <dir>               Override the binary install directory.
   --install-dir <dir>
   -ExtensionDir <dir>             Override the extension install directory.
   --extension-dir <dir>
   -h, --help                      Show this help.
+
+Environment overrides:
+  WJD_HOME                        Override the vault data directory.
+  WJD_NO_GUIDE=1                  Do not open the offline guide.
 "@ | Write-Host
 }
 
@@ -181,12 +191,12 @@ function Update-UserPath {
         if (-not $SeenTarget) {
             [void]$Kept.Add($Directory.Trim())
             $Changed = $true
-            Write-Say "Added $Directory to the user PATH (open a new terminal to pick it up)."
+            Write-Say "  added $Directory to the user PATH (available in this PowerShell session now)."
         } elseif ($RemovedDuplicate) {
             $Changed = $true
-            Write-Say "Removed duplicate entries for $Directory from the user PATH."
+            Write-Say "  removed duplicate entries for $Directory from the user PATH."
         } else {
-            Write-Say "User PATH already contains $Directory."
+            Write-Say "  user PATH already contains $Directory."
         }
 
         if ($Changed) {
@@ -244,7 +254,7 @@ function Build-FromSource {
     if (-not (Test-CommandAvailable "cargo")) {
         Write-Die "Rust/Cargo was not found. Re-run without --from-source to download a prebuilt release, or install Rust from https://rustup.rs."
     }
-    Write-Say "Building wjd password from source (optimized release)..."
+    Write-Say "  building wjd password from source (optimized release)..."
     $Manifest = Join-Path $RepoRoot "Cargo.toml"
     $CargoArgs = @("build", "--release")
     if (Test-Path -LiteralPath (Join-Path $RepoRoot "Cargo.lock") -PathType Leaf) {
@@ -293,6 +303,7 @@ function Get-WindowsTarget {
     }
     switch ($Arch.ToUpperInvariant()) {
         "AMD64" { return "x86_64-pc-windows-msvc" }
+        "X64" { return "x86_64-pc-windows-msvc" }
         default { return $null }
     }
 }
@@ -357,7 +368,65 @@ function Assert-Checksum {
     if ($Actual -ne $Expected) {
         Write-Die "SHA-256 verification FAILED for $Asset (expected $Expected, got $Actual). Aborting without installing."
     }
-    Write-Say "Verified SHA-256: $Asset"
+    Write-Say "  verified SHA-256: $Asset"
+}
+
+function Expand-ReleaseBinary {
+    param([string]$ArchivePath, [string]$DestinationDir)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    New-Item -ItemType Directory -Path $DestinationDir -Force | Out-Null
+    $Staged = Join-Path $DestinationDir "wjd.exe"
+    if (Test-Path -LiteralPath $Staged) {
+        Remove-Item -LiteralPath $Staged -Force
+    }
+
+    $Zip = $null
+    try {
+        $Zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+        $Entries = @($Zip.Entries)
+        if ($Entries.Count -ne 1) {
+            Write-Die "Release archive must contain exactly one file (wjd.exe); found $($Entries.Count) entries."
+        }
+        $Entry = $Entries[0]
+        $RawName = [string]$Entry.FullName
+        $Normalized = $RawName.Replace("\", "/")
+        if (
+            [string]::IsNullOrWhiteSpace($RawName) -or
+            $RawName.StartsWith("/") -or
+            $RawName.StartsWith("\") -or
+            $RawName -match '^[A-Za-z]:' -or
+            $Normalized -match '(^|/)\.\.($|/)' -or
+            $Normalized -ne "wjd.exe"
+        ) {
+            Write-Die "Refusing to extract unexpected or unsafe archive entry: $RawName"
+        }
+        $Input = $Entry.Open()
+        $Output = $null
+        try {
+            $Output = [System.IO.File]::Open(
+                $Staged,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::None
+            )
+            $Input.CopyTo($Output)
+        } finally {
+            if ($null -ne $Output) {
+                $Output.Dispose()
+            }
+            $Input.Dispose()
+        }
+    } catch {
+        Write-Die "Could not safely extract $ArchivePath : $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $Zip) {
+            $Zip.Dispose()
+        }
+    }
+    if (-not (Test-Path -LiteralPath $Staged -PathType Leaf)) {
+        Write-Die "Release archive $ArchivePath did not contain wjd.exe."
+    }
+    return $Staged
 }
 
 function Prepare-Release {
@@ -383,58 +452,13 @@ function Prepare-Release {
     if ($Rc -ne 0) {
         Write-Die "Could not download $ReleaseAsset from $ReleaseBase (network error). $($script:LastDownloadError)"
     }
+    Write-Say "  downloaded checksums.txt and $ReleaseAsset"
 
-    $ChromeZip = Join-Path $script:TmpDir "wjd-extension-chromium.zip"
-    $Rc = Get-ReleaseAsset -Asset "wjd-extension-chromium.zip" -Destination $ChromeZip
-    if ($Rc -eq 2) {
-        Write-Die "Release asset wjd-extension-chromium.zip is missing from the latest release."
-    }
-    if ($Rc -ne 0) {
-        Write-Die "Could not download wjd-extension-chromium.zip from $ReleaseBase (network error). $($script:LastDownloadError)"
-    }
-
-    $FirefoxZip = Join-Path $script:TmpDir "wjd-extension-firefox.zip"
-    $Rc = Get-ReleaseAsset -Asset "wjd-extension-firefox.zip" -Destination $FirefoxZip
-    if ($Rc -eq 2) {
-        Write-Die "Release asset wjd-extension-firefox.zip is missing from the latest release."
-    }
-    if ($Rc -ne 0) {
-        Write-Die "Could not download wjd-extension-firefox.zip from $ReleaseBase (network error). $($script:LastDownloadError)"
-    }
-
-    # Mandatory integrity gate: verify every downloaded asset before any
-    # extraction or installation happens.
+    # Mandatory integrity gate: verify before any extraction or installation.
     Assert-Checksum -Path $BinaryArchive -Asset $ReleaseAsset -ChecksumsFile $Checksums
-    Assert-Checksum -Path $ChromeZip -Asset "wjd-extension-chromium.zip" -ChecksumsFile $Checksums
-    Assert-Checksum -Path $FirefoxZip -Asset "wjd-extension-firefox.zip" -ChecksumsFile $Checksums
 
     $ExtractBinaryDir = Join-Path $script:TmpDir "bin"
-    New-Item -ItemType Directory -Path $ExtractBinaryDir -Force | Out-Null
-    Expand-Archive -LiteralPath $BinaryArchive -DestinationPath $ExtractBinaryDir -Force
-    $StagedBinary = Join-Path $ExtractBinaryDir "wjd.exe"
-    if (-not (Test-Path -LiteralPath $StagedBinary -PathType Leaf)) {
-        Write-Die "Release archive $ReleaseAsset did not contain wjd.exe."
-    }
-    $script:StagedBinary = $StagedBinary
-
-    if (Test-CommandAvailable "Expand-Archive") {
-        $ExtractRoot = Join-Path $script:TmpDir "ext"
-        foreach ($Variant in @("chrome", "firefox")) {
-            New-Item -ItemType Directory -Path (Join-Path $ExtractRoot $Variant) -Force | Out-Null
-        }
-        Expand-Archive -LiteralPath $ChromeZip -DestinationPath (Join-Path $ExtractRoot "chrome") -Force
-        Expand-Archive -LiteralPath $FirefoxZip -DestinationPath (Join-Path $ExtractRoot "firefox") -Force
-        if (-not (Test-Path -LiteralPath (Join-Path $ExtractRoot "chrome\manifest.json") -PathType Leaf)) {
-            Write-Die "Downloaded Chromium extension package is missing manifest.json."
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $ExtractRoot "firefox\manifest.json") -PathType Leaf)) {
-            Write-Die "Downloaded Firefox extension package is missing manifest.json."
-        }
-        $script:ExtractedRoot = $ExtractRoot
-        $script:ExtensionReady = $true
-    } else {
-        Write-Say "No Expand-Archive cmdlet found; the verified wjd binary will generate the extension builds."
-    }
+    $script:StagedBinary = Expand-ReleaseBinary -ArchivePath $BinaryArchive -DestinationDir $ExtractBinaryDir
 }
 
 function Install-Binary {
@@ -461,32 +485,32 @@ function Install-Binary {
     if ($null -ne $InstallError) {
         Write-Die "Could not install wjd.exe to $Target (close any running wjd.exe and retry): $InstallError"
     }
-    Write-Say "Installed binary:   $Target"
+    Write-Say "  installed binary: $Target"
 }
 
 function Install-Extension {
     param([string]$BinaryPath)
-    New-Item -ItemType Directory -Path $ExtensionDir -Force | Out-Null
-    foreach ($Variant in @("chrome", "firefox")) {
-        $Destination = Join-Path $ExtensionDir $Variant
-        if (Test-Path -LiteralPath $Destination) {
-            Remove-Item -LiteralPath $Destination -Recurse -Force
-        }
-    }
-    if ($script:ExtensionReady) {
-        foreach ($Variant in @("chrome", "firefox")) {
-            $Source = Join-Path $script:ExtractedRoot $Variant
-            $Destination = Join-Path $ExtensionDir $Variant
-            Move-Item -LiteralPath $Source -Destination $Destination
-            Write-Say "Installed extension: $Destination"
+    if (Test-Path -LiteralPath $ExtensionDir) {
+        $Item = Get-Item -LiteralPath $ExtensionDir -Force
+        if (($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Write-Die "Extension directory must not be a symbolic link or reparse point: $ExtensionDir"
         }
     } else {
-        $null = & $BinaryPath browser build --output $ExtensionDir
-        if ($LASTEXITCODE -ne 0) {
-            Write-Die "Could not build browser extensions into $ExtensionDir"
+        New-Item -ItemType Directory -Path $ExtensionDir -Force | Out-Null
+    }
+    $null = & $BinaryPath browser build --output $ExtensionDir
+    if ($LASTEXITCODE -ne 0) {
+        Write-Die "Could not build browser extensions into $ExtensionDir"
+    }
+    foreach ($Variant in @("chrome", "firefox")) {
+        $VariantDir = Join-Path $ExtensionDir $Variant
+        if (-not (Test-Path -LiteralPath (Join-Path $VariantDir "manifest.json") -PathType Leaf)) {
+            Write-Die "Browser extension build is missing manifest.json in $VariantDir"
         }
-        Write-Say "Built extension:    $(Join-Path $ExtensionDir 'chrome')"
-        Write-Say "Built extension:    $(Join-Path $ExtensionDir 'firefox')"
+        if (-not (Test-Path -LiteralPath (Join-Path $VariantDir "guide.html") -PathType Leaf)) {
+            Write-Die "Browser extension build is missing guide.html in $VariantDir"
+        }
+        Write-Say "  built extension: $VariantDir"
     }
 }
 
@@ -497,7 +521,7 @@ function Register-BrowserHost {
     try {
         $null = & $BinaryPath browser install
         if ($LASTEXITCODE -eq 0) {
-            Write-Say "Registered native messaging host for Chrome, Chromium, Edge, Brave, and Firefox."
+            Write-Say "  registered native messaging host for Chrome, Chromium, Edge, Brave, and Firefox."
         } else {
             Write-Say "Warning: automatic native host registration failed (exit code $LASTEXITCODE)."
             Write-Say "Run '$BinaryPath browser install' to finish browser setup."
@@ -514,14 +538,100 @@ function Register-BrowserHost {
     }
 }
 
-# Parse arguments manually so both PowerShell-style (-FromSource) and
-# POSIX-style (--from-source / --install-dir / --extension-dir) work.
+function Show-GuideOnce {
+    param([string]$ExtensionRoot)
+    $GuideRoot = Join-Path $ExtensionRoot "chrome"
+    $GuidePath = Join-Path $GuideRoot "guide.html"
+    if (-not (Test-Path -LiteralPath $GuidePath -PathType Leaf)) {
+        return
+    }
+    $GuideItem = Get-Item -LiteralPath $GuidePath -Force
+    if (($GuideItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Write-Say "  offline guide: $GuidePath"
+        return
+    }
+    $FullGuide = [System.IO.Path]::GetFullPath($GuidePath)
+    if (
+        [string]::IsNullOrWhiteSpace($FullGuide) -or
+        -not [System.IO.Path]::IsPathRooted($FullGuide) -or
+        ($FullGuide -match '[\x00-\x1f]')
+    ) {
+        Write-Say "  offline guide: $GuidePath"
+        return
+    }
+
+    if ($NoOpen -or -not [string]::IsNullOrWhiteSpace($env:WJD_NO_GUIDE)) {
+        Write-Say "  offline guide: $FullGuide (auto-open skipped)"
+        return
+    }
+
+    $Marker = Join-Path $DataDir ".guide_shown"
+    $MarkerItem = Get-Item -LiteralPath $Marker -Force -ErrorAction SilentlyContinue
+    if ($null -ne $MarkerItem) {
+        return
+    }
+    if (Test-Path -LiteralPath $DataDir) {
+        $DataItem = Get-Item -LiteralPath $DataDir -Force
+        if (($DataItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            Write-Say "  offline guide: $FullGuide"
+            return
+        }
+    } else {
+        New-Item -ItemType Directory -Path $DataDir -Force | Out-Null
+    }
+    try {
+        [System.IO.File]::WriteAllText($Marker, "shown`n")
+    } catch {
+        Write-Say "  offline guide: $FullGuide"
+        return
+    }
+
+    $CanOpen = [Environment]::UserInteractive
+    if (
+        -not [string]::IsNullOrWhiteSpace($env:SSH_CONNECTION) -or
+        -not [string]::IsNullOrWhiteSpace($env:SSH_CLIENT) -or
+        -not [string]::IsNullOrWhiteSpace($env:SSH_TTY) -or
+        ($env:SESSIONNAME -ieq "Services")
+    ) {
+        $CanOpen = $false
+    }
+    if ($CanOpen) {
+        try {
+            $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            $Principal = New-Object Security.Principal.WindowsPrincipal -ArgumentList $Identity
+            if ($Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                $CanOpen = $false
+            }
+        } catch {
+            $CanOpen = $false
+        }
+    }
+    if ($CanOpen) {
+        try {
+            $StartInfo = New-Object System.Diagnostics.ProcessStartInfo
+            $StartInfo.FileName = $FullGuide
+            $StartInfo.UseShellExecute = $true
+            $null = [System.Diagnostics.Process]::Start($StartInfo)
+            Write-Say "  opened offline guide: $FullGuide"
+            return
+        } catch {
+            # Fall through to printing the validated local path.
+        }
+    }
+    Write-Say "  offline guide: $FullGuide"
+    Write-Say "    Open this local file in any browser for setup and security tips."
+}
+
+# Parse arguments manually so both PowerShell-style (-FromSource / -NoOpen) and
+# POSIX-style (--from-source / --no-open / --install-dir) work.
 $Index = 0
 while ($Index -lt $args.Count) {
     $Raw = [string]$args[$Index]
     $Key = $Raw.ToLowerInvariant()
     if ($Key -eq "--from-source" -or $Key -eq "-fromsource") {
         $FromSource = $true
+    } elseif ($Key -eq "--no-open" -or $Key -eq "-noopen") {
+        $NoOpen = $true
     } elseif ($Key -eq "-installdir" -or $Key -eq "--install-dir") {
         $Index++
         if ($Index -ge $args.Count) {
@@ -553,8 +663,15 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
 if ([string]::IsNullOrWhiteSpace($ExtensionDir)) {
     Write-Die "ExtensionDir cannot be empty."
 }
+if ([string]::IsNullOrWhiteSpace($DataDir)) {
+    Write-Die "Data directory cannot be empty."
+}
+if (($InstallDir -match '[\x00-\x1f]') -or ($ExtensionDir -match '[\x00-\x1f]') -or ($DataDir -match '[\x00-\x1f]')) {
+    Write-Die "Install paths must not contain control characters."
+}
 $InstallDir = [System.IO.Path]::GetFullPath($InstallDir)
 $ExtensionDir = [System.IO.Path]::GetFullPath($ExtensionDir)
+$DataDir = [System.IO.Path]::GetFullPath($DataDir)
 
 try {
     try {
@@ -567,42 +684,56 @@ try {
     $script:TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("wjd-install-" + [Guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Path $script:TmpDir -Force | Out-Null
 
+    Write-Say "[1/6] Detecting Windows architecture"
+    $Target = Get-WindowsTarget
+    if ($null -ne $Target) {
+        Write-Say "  $Target"
+    } else {
+        Write-Say "  no prebuilt release for this Windows architecture"
+    }
+
     if ($FromSource) {
+        Write-Say "[2/6] Building from source"
         Build-FromSource
         if ($null -eq $script:SourceBinary) {
             Write-Die "Source build did not produce a wjd.exe binary."
         }
         $script:ResolvedBinary = $script:SourceBinary
-    } else {
-        $Target = Get-WindowsTarget
-        if ($null -eq $Target) {
-            Try-SourceFallback "No prebuilt release binary exists for this Windows architecture"
+    } elseif ($null -ne $Target) {
+        Write-Say "[2/6] Downloading and verifying release"
+        Prepare-Release -Target $Target
+        if ($script:PrepareResult -eq 2) {
+            Try-SourceFallback "No prebuilt release binary exists for $Target"
             if ($null -eq $script:SourceBinary) {
                 Write-Die "Source build did not produce a wjd.exe binary."
             }
             $script:ResolvedBinary = $script:SourceBinary
+        } elseif ($script:PrepareResult -ne 0) {
+            Write-Die "Could not prepare the release download."
         } else {
-            Prepare-Release -Target $Target
-            if ($script:PrepareResult -eq 2) {
-                Try-SourceFallback "No prebuilt release binary exists for $Target"
-                if ($null -eq $script:SourceBinary) {
-                    Write-Die "Source build did not produce a wjd.exe binary."
-                }
-                $script:ResolvedBinary = $script:SourceBinary
-            } elseif ($script:PrepareResult -ne 0) {
-                Write-Die "Could not prepare the release download."
-            } else {
-                $script:ResolvedBinary = $script:StagedBinary
-            }
+            $script:ResolvedBinary = $script:StagedBinary
         }
+    } else {
+        Write-Say "[2/6] Building from source"
+        Try-SourceFallback "No prebuilt release binary exists for this Windows architecture"
+        if ($null -eq $script:SourceBinary) {
+            Write-Die "Source build did not produce a wjd.exe binary."
+        }
+        $script:ResolvedBinary = $script:SourceBinary
     }
 
+    Write-Say "[3/6] Installing wjd binary"
     Install-Binary -SourceBinary $script:ResolvedBinary -TargetDirectory $InstallDir
     $InstalledBinary = Join-Path $InstallDir "wjd.exe"
+
+    Write-Say "[4/6] Building browser extensions locally"
     Install-Extension -BinaryPath $InstalledBinary
+
+    Write-Say "[5/6] Configuring PATH and browser bridge"
     Update-UserPath -Directory $InstallDir
     Register-BrowserHost -BinaryPath $InstalledBinary
 
+    Write-Say "[6/6] Finishing setup"
     $Version = $null
     $OldNoColor = $env:NO_COLOR
     $env:NO_COLOR = "1"
@@ -621,18 +752,22 @@ try {
         }
     }
     if ($null -ne $Version) {
-        Write-Say "Version:            $($Version -join ' ')"
+        Write-Say "  version: $($Version -join ' ')"
     }
+    Show-GuideOnce -ExtensionRoot $ExtensionDir
 
     Write-Say ""
     Write-Say "Next steps:"
-    Write-Say "  1. Open a new PowerShell window (or reload PATH in this one)."
-    Write-Say "  2. Create your vault:        wjd init"
-    Write-Say "  3. Add your first account:   wjd add github --gen"
-    Write-Say "  4. Load the browser extension from:"
+    Write-Say "  1. Create your vault:        wjd init"
+    Write-Say "  2. Add your first account:   wjd add github --gen"
+    Write-Say "  3. Retrieve securely:        wjd get github"
+    Write-Say "  4. Lock when finished:       wjd lock"
+    Write-Say "  5. Load the browser extension from:"
     Write-Say "       Chromium/Edge/Brave:     $(Join-Path $ExtensionDir 'chrome')"
     Write-Say "       Firefox:                 $(Join-Path $ExtensionDir 'firefox\manifest.json')"
-    Write-Say "  5. Unlock for the browser bridge when needed: wjd unlock --ttl 5"
+    Write-Say "  6. Unlock for browser use:   wjd unlock --ttl 5"
+    Write-Say '  7. Optional Bash prompt:     add eval "$(wjd shell-init bash)" to ~/.bashrc'
+    Write-Say "  Offline guide:               $(Join-Path $ExtensionDir 'chrome\guide.html')"
 } finally {
     if ($null -ne $script:TmpDir -and (Test-Path -LiteralPath $script:TmpDir)) {
         Remove-Item -LiteralPath $script:TmpDir -Recurse -Force -ErrorAction SilentlyContinue

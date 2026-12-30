@@ -127,15 +127,17 @@ pub fn manifest_path(browser: &str, home: &Path, platform: Platform) -> PathBuf 
 }
 
 pub fn manifest_payload(executable: &Path, browser: &str) -> Value {
-    let mut payload = json!({
-        "name": NATIVE_HOST_NAME,
-        "description": "wjd password local native messaging host",
-        "path": executable.to_string_lossy(),
-        "type": "stdio",
-    });
-    let object = payload
-        .as_object_mut()
-        .expect("manifest payload is an object");
+    let mut object = serde_json::Map::new();
+    object.insert("name".to_string(), json!(NATIVE_HOST_NAME));
+    object.insert(
+        "description".to_string(),
+        json!("wjd password local native messaging host"),
+    );
+    object.insert(
+        "path".to_string(),
+        json!(executable.to_string_lossy().into_owned()),
+    );
+    object.insert("type".to_string(), json!("stdio"));
     if browser == "firefox" {
         object.insert(
             "allowed_extensions".to_string(),
@@ -147,7 +149,7 @@ pub fn manifest_payload(executable: &Path, browser: &str) -> Value {
             json!([format!("chrome-extension://{}/", chromium_extension_id())]),
         );
     }
-    payload
+    Value::Object(object)
 }
 
 fn current_executable() -> Result<PathBuf> {

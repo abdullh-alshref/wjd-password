@@ -1,11 +1,14 @@
 //! Platform-specific filesystem helpers: private permissions, atomic writes,
 //! best-effort secure deletion, and home directory resolution.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(unix))]
+use std::time::SystemTime;
 
 use rand_core::{OsRng, RngCore};
+use zeroize::Zeroize;
 
 /// Enable ANSI escape processing on Windows console handles. Returns `false`
 /// when Virtual Terminal processing is unavailable (for example, legacy
@@ -79,8 +82,30 @@ pub fn home_dir() -> PathBuf {
 }
 
 /// Create a directory hierarchy and restrict the final directory to the user.
+/// Refuses to operate when the target itself is a symbolic link.
 pub fn secure_create_dir_all(path: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to use symbolic link as private directory",
+            ));
+        }
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "private directory path exists and is not a directory",
+            ));
+        }
+    }
     fs::create_dir_all(path)?;
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "private directory path changed unexpectedly",
+        ));
+    }
     secure_dir_permissions(path)
 }
 
@@ -259,31 +284,242 @@ pub fn atomic_write_private(path: &Path, data: &[u8], secure_parent: bool) -> io
     Ok(())
 }
 
-/// Best-effort overwrite with zeros followed by removal. Used for session files
-/// containing cached derived keys and for other sensitive temporary files.
-pub fn secure_unlink(path: &Path) -> io::Result<()> {
+/// Identity captured from `symlink_metadata` before opening a sensitive file.
+/// On Unix this uses the device/inode pair so a path swapped between the
+/// metadata check and the open is detected; elsewhere it falls back to
+/// length/timestamps.
+#[derive(Clone, Debug)]
+pub struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    created: Option<SystemTime>,
+    #[cfg(not(unix))]
+    modified: Option<SystemTime>,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                created: meta.created().ok(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+
+    /// Strict comparison used right after opening a file (before any writes).
+    fn matches_open(&self, meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            meta.len() == self.len
+                && meta.created().ok() == self.created
+                && meta.modified().ok() == self.modified
+        }
+    }
+
+    /// Comparison used when deciding whether a path still names the same file.
+    /// On non-Unix platforms the modification time is excluded because the
+    /// caller may have just overwritten the file in place.
+    fn matches_path(&self, meta: &Metadata) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            meta.dev() == self.dev && meta.ino() == self.ino
+        }
+        #[cfg(not(unix))]
+        {
+            meta.len() == self.len && meta.created().ok() == self.created
+        }
+    }
+}
+
+/// Read a regular file without following symbolic links and with a hard upper
+/// bound on its size. Returns the bytes and the identity of the opened file so
+/// callers can perform race-safe cleanup later.
+pub fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: u64,
+) -> io::Result<(Vec<u8>, FileIdentity)> {
+    let link_meta = fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to follow symbolic link",
+        ));
+    }
+    if !link_meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    let identity = FileIdentity::from_metadata(&link_meta);
+    if link_meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || !identity.matches_open(&meta) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "file changed while opening",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(4096) as usize);
+    let mut handle = file.take(max_bytes.saturating_add(1));
+    handle.read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        bytes.zeroize();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds size limit",
+        ));
+    }
+    Ok((bytes, identity))
+}
+
+fn overwrite_with_zeros(file: &mut File, len: u64) {
+    let _ = file.seek(SeekFrom::Start(0));
+    let zeros = [0u8; 8192];
+    let mut remaining = len;
+    while remaining > 0 {
+        let chunk = remaining.min(zeros.len() as u64) as usize;
+        if file.write_all(&zeros[..chunk]).is_err() {
+            break;
+        }
+        remaining -= chunk as u64;
+    }
+    let _ = file.flush();
+    let _ = file.sync_all();
+}
+
+fn remove_if_same_identity(path: &Path, identity: &FileIdentity) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
-            if meta.file_type().is_file() {
-                if let Ok(mut file) = OpenOptions::new().write(true).open(path) {
-                    let zeros = [0u8; 8192];
-                    let mut remaining = meta.len();
-                    while remaining > 0 {
-                        let chunk = remaining.min(zeros.len() as u64) as usize;
-                        if file.write_all(&zeros[..chunk]).is_err() {
-                            break;
-                        }
-                        remaining -= chunk as u64;
-                    }
-                    let _ = file.flush();
-                    let _ = file.sync_all();
+            if meta.file_type().is_file() && identity.matches_path(&meta) {
+                match fs::remove_file(path) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err),
                 }
+            } else {
+                Ok(())
             }
-            fs::remove_file(path)
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
+}
+
+/// Best-effort overwrite with zeros followed by removal. Used for session files
+/// containing cached derived keys and for other sensitive temporary files.
+/// Symbolic links are never followed: a link entry is unlinked by itself and
+/// its target is left untouched.
+pub fn secure_unlink(path: &Path) -> io::Result<()> {
+    let link_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if !link_meta.file_type().is_file() {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        };
+    }
+    let identity = FileIdentity::from_metadata(&link_meta);
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            return remove_if_same_identity(path, &identity)
+        }
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || !identity.matches_open(&meta) {
+        // The path was replaced between lstat and open; never overwrite the
+        // swapped-in file.
+        return Ok(());
+    }
+    overwrite_with_zeros(&mut file, meta.len());
+    drop(file);
+    remove_if_same_identity(path, &identity)
+}
+
+/// Overwrite and remove `path` only when it is still the exact regular file
+/// identified by `identity` and its contents still equal `expected`. Used to
+/// clean up expired/malformed session files without deleting a newer session
+/// written concurrently by another process.
+pub fn secure_unlink_if_unchanged(
+    path: &Path,
+    identity: &FileIdentity,
+    expected: &[u8],
+) -> io::Result<bool> {
+    let link_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if !link_meta.file_type().is_file() || !identity.matches_open(&link_meta) {
+        return Ok(false);
+    }
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file()
+        || !identity.matches_open(&meta)
+        || meta.len() != expected.len() as u64
+    {
+        return Ok(false);
+    }
+    let mut current = vec![0u8; expected.len()];
+    if file.read_exact(&mut current).is_err() {
+        current.zeroize();
+        return Ok(false);
+    }
+    let same = current == expected;
+    current.zeroize();
+    if !same {
+        return Ok(false);
+    }
+    overwrite_with_zeros(&mut file, meta.len());
+    drop(file);
+    remove_if_same_identity(path, identity)?;
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -299,16 +535,201 @@ pub fn mode_bits(_path: &Path) -> Option<u32> {
     None
 }
 
-/// Write non-secret files (for example, browser extension assets).
+/// Write non-secret files (for example, browser extension assets) atomically.
+/// Refuses to write through a symbolic link at the destination path.
 pub fn write_public_file(path: &Path, data: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to overwrite symbolic link",
+            ));
+        }
     }
-    let mut file = File::create(path)?;
-    file.write_all(data)?;
-    file.flush()?;
+    let tmp_path = temp_path_for(path);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    let write_result = (|| -> io::Result<()> {
+        file.write_all(data)?;
+        file.flush()?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     Ok(())
+}
+
+/// Human-readable permission summary used by the welcome banner and doctor.
+/// POSIX shows the octal modes; Windows reports whether the ACL is user-only.
+pub fn permission_summary(path: &Path, is_dir: bool) -> String {
+    #[cfg(unix)]
+    {
+        let _ = is_dir;
+        match mode_bits(path) {
+            Some(mode) => {
+                let private = mode & 0o077 == 0;
+                if private {
+                    format!("{mode:04o}")
+                } else {
+                    format!("{mode:04o} (!)")
+                }
+            }
+            None => "missing".to_string(),
+        }
+    }
+    #[cfg(windows)]
+    {
+        match windows_acl_diagnostic(path) {
+            Ok((true, detail)) => {
+                let _ = is_dir;
+                format!("ACL ok ({detail})")
+            }
+            Ok((false, _)) => "ACL too open (!)".to_string(),
+            Err(_) => "ACL unchecked".to_string(),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, is_dir);
+        "unchecked".to_string()
+    }
+}
+
+/// Run `icacls` and determine whether the target is inherited-free and only
+/// grants the current user. Returns `(is_private, summary)` for diagnostics.
+#[cfg(windows)]
+pub fn windows_acl_diagnostic(path: &Path) -> io::Result<(bool, String)> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = Command::new("icacls")
+        .arg(path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            "icacls failed while inspecting permissions",
+        ));
+    }
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let user = user.trim();
+    let inherited = text.contains("(I)");
+    let has_user = !user.is_empty() && text.to_lowercase().contains(&user.to_lowercase());
+    let broad_principals = ["Everyone", "BUILTIN\\Users", "Authenticated Users"];
+    let has_broad = broad_principals
+        .iter()
+        .any(|principal| text.to_lowercase().contains(&principal.to_lowercase()));
+    let private = has_user && !inherited && !has_broad;
+    let summary = if user.is_empty() {
+        "current user unknown".to_string()
+    } else if private {
+        format!("user-only: {user}")
+    } else if inherited || has_broad {
+        "inherited or broad entries present".to_string()
+    } else {
+        format!("user entry missing for {user}")
+    };
+    Ok((private, summary))
 }
 
 /// Compile-time/source embedded wordlist for passphrase generation.
 pub const WORDLIST_RAW: &str = include_str!("wordlist.txt");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_read_rejects_symlinks_and_oversized_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let regular = dir.path().join("regular");
+        fs::write(&regular, b"small").unwrap();
+        let (bytes, _) = read_regular_file_bounded(&regular, 16).unwrap();
+        assert_eq!(bytes, b"small");
+        assert!(read_regular_file_bounded(&regular, 4).is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let target = dir.path().join("target");
+            fs::write(&target, b"secret-target").unwrap();
+            let link = dir.path().join("link");
+            symlink(&target, &link).unwrap();
+            assert!(read_regular_file_bounded(&link, 1024).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"secret-target");
+        }
+    }
+
+    #[test]
+    fn conditional_unlink_preserves_concurrently_replaced_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        fs::write(&path, b"old-session").unwrap();
+        let (bytes, identity) = read_regular_file_bounded(&path, 1024).unwrap();
+
+        // Simulate another process atomically writing a fresh session.
+        let replacement = dir.path().join("replacement");
+        fs::write(&replacement, b"new-session").unwrap();
+        fs::rename(&replacement, &path).unwrap();
+
+        let removed = secure_unlink_if_unchanged(&path, &identity, &bytes).unwrap();
+        assert!(!removed);
+        assert_eq!(fs::read(&path).unwrap(), b"new-session");
+
+        // The matching unchanged file is still overwritten and removed.
+        let (bytes, identity) = read_regular_file_bounded(&path, 1024).unwrap();
+        assert!(secure_unlink_if_unchanged(&path, &identity, &bytes).unwrap());
+        assert!(!path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_directory_and_public_file_reject_symlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link_dir = dir.path().join("link-dir");
+        symlink(&real, &link_dir).unwrap();
+        assert!(secure_create_dir_all(&link_dir).is_err());
+
+        let target = dir.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+        let link_file = dir.path().join("link-file");
+        symlink(&target, &link_file).unwrap();
+        assert!(write_public_file(&link_file, b"new").is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_unlink_removes_symlink_without_touching_target() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"do-not-zero").unwrap();
+        let link = dir.path().join("link");
+        symlink(&target, &link).unwrap();
+        secure_unlink(&link).unwrap();
+        assert!(!link.exists());
+        assert_eq!(fs::read(&target).unwrap(), b"do-not-zero");
+    }
+}

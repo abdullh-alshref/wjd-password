@@ -1,6 +1,6 @@
 [package]
 name = "wjd-password"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.80"
 description = "Zero-knowledge local password manager CLI with an encrypted vault, timed sessions, and a browser extension native bridge"
@@ -24,12 +24,11 @@ aes-gcm = { version = "0.10", features = ["zeroize"] }
 argon2 = "0.5"
 arboard = { version = "3", default-features = false }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 hkdf = "0.12"
 hmac = "0.12"
-owo-colors = "4"
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }

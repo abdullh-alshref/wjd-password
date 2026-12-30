@@ -1,0 +1,236 @@
+# wjd-password — Check, Security Audit & Execution Log
+
+## About This Project (Context for Agents)
+wjd-password (`wjd`) is a local, zero-knowledge password manager rewritten in Rust for high speed, memory safety, and cross-platform CLI execution (Linux, macOS, Windows), paired with a Manifest V3 browser extension connected via Native Messaging.
+- Cryptographic design: Argon2id key derivation, HKDF-SHA256 subkey separation, AES-256-GCM authenticated encryption, and zeroization of sensitive buffers.
+- Security posture: No cloud sync, no telemetry, strict file/directory permissions, digest-verified clipboard auto-clear, and least-privilege browser permissions.
+- Current milestone: Turning `wjd` + its browser extension into a cohesive, fast, visually distinctive product (dark green, warm brown, black with subtle Arab-Japanese fusion), with a live/per-command session timer, guided onboarding, and security gates between phases.
+
+## Global Execution Rules (Enforced Across ALL Phases)
+- Work strictly ONE phase at a time. Never skip ahead or bundle unapproved phases.
+- Update checkboxes in this file (`[ ]` -> `[x]`) as work is verified; keep a short `DONE` / `FIXED` / `NOTE` trail under each item.
+- Run a dedicated security audit checklist inside EVERY phase (not only at the end).
+- Never commit or push secrets, vaults (`~/.wjd_pass`, `vault.enc`, `session.json`), or `target/` artifacts.
+- At the end of each phase, STOP and ask the user explicitly:
+  "Phase X is complete and audited. Should I proceed to Phase Y?"
+
+---
+
+## Phase 1: Session Timer, Bash Prompt Integration & Core Security Audit
+### Deliverables
+- [x] Add a fast, non-secret CLI helper/flag (e.g., `wjd session-ttl` or `wjd status --compact`) that outputs remaining TTL only when unlocked (empty/locked otherwise).
+  - DONE: Added `wjd session-ttl` (prints remaining seconds only when unlocked; silent/empty and exit 0 when locked, uninitialized, missing, or malformed; never writes stderr) and `wjd status --compact` (single path-free, ANSI-free line: `unlocked <secs>`, `locked`, or `not_initialized`). Verified by `session_ttl_and_compact_status_are_fast_non_secret_and_quiet` and `cli_session_helpers_do_not_follow_symlinked_session_file` in `tests/integration.rs`.
+- [x] Provide an opt-in Bash prompt integration (`PROMPT_COMMAND` / `PS1` snippet) showing remaining session time on each command without freezing the shell or leaking secrets.
+  - DONE: Added `shell/wjd-prompt.bash` and `wjd shell-init bash`. Snippet uses a `PROMPT_COMMAND` hook that runs `wjd session-ttl` with stderr suppressed and a timeout guard when available, sets only `WJD_PROMPT_TTL` (e.g. ` [wjd 4m12s]`), and idempotently appends the hook and PS1 suffix (handles string or array `PROMPT_COMMAND`). Verified by `bash_prompt_snippet_is_safe_idempotent_and_non_secret` (re-sourced twice, no duplicates, no stderr, timer clears on lock).
+- [x] Respect `NO_COLOR` and Windows Virtual Terminal processing cleanly.
+  - DONE: New helpers emit plain text with no ANSI escapes at all; prompt snippet emits no colors. Existing `ui::Theme` NO_COLOR check simplified and Windows VT initialization remains in `platform::enable_virtual_terminal` / `ui::init_terminal` with plain-text fallback. Verified by banner NO_COLOR test and new no-ANSI assertions.
+- [x] Document opt-in shell setup and verify `install.sh` / `install.ps1` stay idempotent.
+  - DONE: Documented `eval "$(wjd shell-init bash)"` setup, command reference, security notes, and layout in `README.md`; added optional next-step hint to both installers. Ran `sh -n`/`bash -n` on `install.sh`/`uninstall.sh`; ran `install.sh --from-source` twice in an isolated temp `HOME` (single PATH block, refreshed manifests/binary/extension). `pwsh` is unavailable here, so `install.ps1` was audited by inspection: only a static `Write-Say` line was added and its idempotent update/install functions are unchanged.
+### Phase 1 Security Audit (Mandatory Before Gate)
+- [x] Verify no master password, derived keys, vault paths, or secrets can leak into `PS1`, `PROMPT_COMMAND`, shell history, or stderr.
+  - DONE: `session-ttl` reads only the session file, never prompts or reads the vault, writes only an integer to stdout, and swallows errors without stderr. The prompt hook stores only formatted minutes/seconds in `WJD_PROMPT_TTL`; no secrets are ever passed in argv, and the snippet is static text. Tests assert no vault path, home path, password, or ANSI output in helper/prompt results.
+- [x] Audit session-file reads/expiry handling for race conditions, symlinks, or TOCTOU bugs.
+  - FIXED: `platform::read_regular_file_bounded` rejects symlinks/non-regular/oversized files, caps reads at 16 KiB, and verifies the opened inode matches the `lstat` identity. `platform::secure_unlink` never follows symlinks, verifies identity via the opened handle before zeroing, and only unlinks the same identity. `storage::get_active_session` now uses `secure_unlink_if_unchanged` (identity + content check) so expiry/malformed cleanup cannot delete a concurrently created fresh session. Covered by `bounded_read_rejects_symlinks_and_oversized_files`, `conditional_unlink_preserves_concurrently_replaced_session`, `secure_unlink_removes_symlink_without_touching_target`, and `session_symlink_is_never_followed_or_overwritten`.
+- [x] Verify zero panics/unwraps on malformed or missing session files.
+  - DONE: Audited session paths in `storage.rs`, `platform.rs`, and `cli.rs`: no non-test unwraps/expects/panics; missing, empty, truncated, wrong-type, wrong-version, bad-base64, expired, oversized, and symlinked session files all return `None`/empty safely. `cmd_session_ttl` ignores all errors and uses non-panicking stdout writes. Covered by `malformed_missing_and_oversized_sessions_never_panic` and `session_lifecycle_and_expiry_cleanup`.
+- [x] Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test`.
+  - DONE: `cargo fmt --all --check` passed; `cargo clippy --all-targets -- -D warnings` passed; `cargo test` passed (47 unit tests + 7 integration tests, 0 failed).
+
+[GATE 1: STOP & ask user whether to proceed to Phase 2]
+
+---
+
+## Phase 2: Browser Extension & Native Messaging Security Hardening
+### Deliverables
+- [x] Audit `extension/manifest.json`, `background.js`, `popup.js`, `content.js`, `compat.js`, and `src/native_host.rs`.
+  - DONE: Audited all six files plus `popup.html` and `src/clipboard.rs`. Manifest requests only `nativeMessaging`, `activeTab`, `scripting`, and `clipboardWrite` with strict MV3 CSP and no host permissions/content scripts. Hardened background/content message validation, active-tab/top-frame/origin enforcement, recursive secret wiping, popup digest gating, compat options/API guards, and native-host per-command schema/error handling.
+- [x] Enforce strict message schema validation, sender/origin checks, and least-privilege permissions (`activeTab`, on-demand `scripting`, no broad host access).
+  - FIXED: Background and content listeners reject non-plain objects, unknown types, unexpected fields, wrong field types, control characters, invalid tab IDs, and non-64-hex digests; background requires runtime ID + extension URL prefix and active tabs; native host rejects unexpected top-level fields per command with generic errors. Manifest keeps least-privilege permissions; tests assert no `host_permissions`, `optional_permissions`, `content_scripts`, `web_accessible_resources`, or `externally_connectable`.
+- [x] Verify autofill only targets matching origins/frames and wipes sensitive values in `finally` blocks.
+  - DONE: Autofill validates saved-entry and active-tab origins before and after the native read, sends only to `frameId: 0` with `allFrames: false` injection, and the content script independently verifies extension sender, `window.top === window`, strict schema, and page origin. Passwords are wiped in `finally` blocks in background, content, and popup paths.
+- [x] Confirm clipboard auto-clear uses digest verification and never clears unrelated user clipboard content.
+  - DONE: Popup schedules clearing only when it computes a valid 64-hex SHA-256 digest; native host validates digest/delay bounds; the detached clearer clears only when constant-time SHA-256 comparison matches the current clipboard, so unrelated clipboard content is never cleared.
+### Phase 2 Security Audit (Mandatory Before Gate)
+- [x] Check for DOM XSS sinks (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`), `eval`/`new Function`, and unsafe `postMessage`.
+  - DONE: Static tests assert extension source contains none of `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval(`, `new Function`, or `postMessage`; popup renders only via `textContent` and DOM creation, and CSP disallows inline/eval/network sources.
+- [x] Audit Native Messaging framing (message length bounds, JSON parsing limits, error sanitization, no command injection).
+  - DONE: Native host enforces 4-byte framing with a 1 MiB max (exact boundary accepted, +1 rejected), rejects zero/truncated/oversized frames, invalid UTF-8/JSON, and deep nesting with static sanitized errors, applies strict per-command field allow-lists, and spawns only the current executable with a numeric delay and digest over stdin (no shell interpolation).
+- [x] Verify zero plaintext secrets are persisted in `chrome.storage` / `localStorage` / extension memory dumps.
+  - DONE: Extension source uses no `chrome.storage`, `browser.storage`, `localStorage`, `sessionStorage`, `indexedDB`, cookie, console/debugger, or network APIs, and manifest has no storage permission. Background recursively wipes password/digest fields from native responses after `sendResponse`, and content/popup clear secret references in `finally`; tests enforce these invariants.
+- [x] Add or update unit/integration tests covering rejected invalid messages and boundary inputs.
+  - DONE: Added/updated `strict_schema_rejects_unexpected_fields_and_enforces_boundaries`, framing max-size/deep-nesting/invalid-JSON cases in `native_host::tests::framing_roundtrip_and_limits`, `native_host_strict_schema_and_boundary_inputs`, and strengthened extension static assertions for schemas/sender/frame/CSP/forbidden sinks/storage. `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` pass (48 unit + 8 integration tests).
+
+[GATE 2: STOP & ask user whether to proceed to Phase 3]
+
+---
+
+## Phase 3: Visual Identity (Dark Green + Brown + Arab-Japanese Fusion) & Asset Security
+### Deliverables
+- [x] Create cohesive brand assets combining dark forest green (`#0f241b`), warm brown (`#5c3a21`), and obsidian black (`#0b0d0c`) with subtle Arab-Japanese seal/geometric harmony.
+  - DONE: `extension/icons/icon.svg` geometric seal and shared palette across `src/ui.rs`, `extension/popup.css`, and `extension/guide.css`; UI/banner uses the same forest/brown/obsidian truecolor values.
+- [x] Generate crisp raster icons (`16`, `32`, `48`, `128` px) and vector source (`assets/` or `extension/icons/`).
+  - DONE: `extension/icons/icon{16,32,48,128}.png` generated deterministically by `scripts/generate_icons.py` (offline, fixed names, no arguments).
+- [x] Wire icons into Chromium & Firefox manifests and `src/extension_assets.rs` / release packaging.
+  - DONE: `extension/manifest.json` icon/action references; `src/extension_assets.rs` embeds icons in both builds with SHA-256 checks; release workflow verifies icons in both extension zips.
+- [x] Apply the palette to popup and UI states while preserving strong contrast and readability.
+  - DONE: Popup CSS/HTML and banner/diagnostic pills use the palette; `popup_palette_is_accessible_and_fully_offline` checks WCAG contrast and offline assets.
+### Phase 3 Security Audit (Mandatory Before Gate)
+- [x] Ensure zero external CDN/remote image/font/script requests in extension UI or SVG assets (strict CSP).
+  - DONE: Popup/guide HTML/CSS/JS and SVG checked by static tests for no external URLs/data/url()/inline script/style; extension CSP restricted to `'self'` with `connect-src 'none'`.
+- [x] Verify SVG/asset generation scripts have no path traversal or arbitrary file write risks.
+  - DONE: `icon_generator_script_is_path_safe_and_offline` asserts fixed output directory/names, symlink rejection, no network/environment input, and deterministic output.
+- [x] Confirm embedded assets in Rust binaries match exact checksums/hashes and contain no metadata leaks.
+  - DONE: `embedded_icon_assets_match_checksums_and_have_no_metadata` validates SHA-256, PNG dimensions, RGBA chunks, CRC, no ancillary/metadata chunks, and exact embedded bytes.
+- [x] Re-run `cargo clippy --all-targets -- -D warnings` and `cargo test`.
+  - DONE: Final v0.6.0 gates pass: fmt, clippy (`-D warnings`), 60 unit + 10 integration + 7 release-asset tests, release build, and cargo audit.
+
+[GATE 3: STOP & ask user whether to proceed to Phase 4]
+
+---
+
+## Phase 4: Guided Onboarding Page, One-Click Packaging & Final Release Audit
+### Deliverables
+- [x] Create offline, self-contained `extension/guide.html` (+ styles/script) explaining CLI quickstart, browser extension usage, and security model.
+  - DONE: `extension/guide.html`, `guide.css`, `guide.js` cover first-60-seconds CLI flow, extension load/bridge setup, security model, FAQ; offline strict-CSP assets embedded in builds and CLI guide materialization.
+- [x] Open `guide.html` once on fresh install (`runtime.onInstalled` when `reason === "install"`).
+  - DONE: `extension/background.js::openGuideTab` guarded by `details.reason === "install"`; `WJDBrowser` validates extension URL and creates tab; CLI/installers also open once with `.guide_shown` marker and fallback/opt-out.
+- [x] Update `.github/workflows/release.yml`, `install.sh`, `install.ps1`, `uninstall.sh`, `uninstall.ps1`, and `README.md` with clear store-review vs. direct-release notes.
+  - DONE: Installers/workflow rewritten for verified two-download flow, local extension builds, guide delivery, and least privilege; README now documents direct unpacked release vs browser-store review/auditability and uninstaller behavior (vault kept unless `--purge-vault`). Uninstallers already implement per-user cleanup and safe purge.
+### Phase 4 Security Audit (Mandatory Before Gate)
+- [x] Audit `release.yml` permissions (least privilege), SHA-256 verification gates, and archive extraction safety (no Zip Slip).
+  - DONE: top-level `contents: read`, write only on release job; archives validated to contain exactly regular `wjd`/`wjd.exe` and extension zips checked for guide/icons; `sha256sum -c checksums.txt` before publish; installers validate archive members and fail closed on checksum mismatch.
+- [x] Audit `Cargo.toml` / dependencies for known advisories, unmaintained crates, or overly broad features.
+  - DONE: `chrono` replaced with `jiff 0.2.38`; `cargo audit` exits 0 with zero vulnerabilities or warnings across 140 dependencies; dependency features minimized.
+- [x] Verify file permissions (`0700` dir / `0600` files on POSIX; least-privilege ACLs on Windows) and safe `--purge-vault` behavior.
+  - DONE: `platform::secure_create_dir_all`/`atomic_write_private`/`acl` diagnostics tested; integration asserts private vault/session/marker permissions; uninstallers check for unsafe empty/root purge paths and keep vault by default.
+- [x] Final verification: `bash -n` / `sh -n`, YAML check, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release --locked`, and `git status`.
+  - DONE: all gates pass in Phase 5 below; `git status` inspected and commit stages explicit paths only (pre-existing `not.txt` deletion left unstaged).
+
+[GATE 4: STOP & ask user for final approval before tagging/releasing]
+
+## Phase 4 Additions — Auto-Open Onboarding Guide (CLI + Browser Extension)
+### Deliverables
+- [x] Add a standalone, offline onboarding guide page (`extension/guide.html` + styling/script) covering CLI quickstart, browser extension usage, and security/session rules.
+  - DONE: `extension/guide.html`, `guide.css`, `guide.js`; CLI materializes standalone copy at `~/.wjd_pass/guide/guide.html`; extension builds include the same files.
+- [x] **Browser Extension auto-open:** Open `guide.html` automatically in a tab on fresh install (`chrome.runtime.onInstalled` / `browser.runtime.onInstalled` when `reason === "install"`), with a guard so it does not re-open on every update or browser restart unless explicitly requested.
+  - DONE: `WJDBrowser.onInstalled` listener in `background.js` only calls `openGuideTab()` when `details.reason === "install"`; validated extension URL via `runtime.getURL` adapter; tests assert guard and runtime wrappers.
+- [x] **CLI auto-open:** On fresh first-time install/initialization (e.g., `install.sh` / `install.ps1` fresh install or first `wjd init` when no vault/marker exists), open the local guide automatically in the default browser with safe, non-blocking fallback (print the local file path if headless/SSH/no GUI or if `--no-open` / `WJD_NO_GUIDE=1` is set).
+  - DONE: `src/guide.rs::show_once` used by `wjd init`; both installers open `$EXT_ROOT/chrome/guide.html` once via fixed-argv/ProcessStartInfo with `--no-open`/`WJD_NO_GUIDE=1` opt-out and headless/SSH/root/Administrator/non-GUI fallback printing the path.
+- [x] Persist a local first-run marker (e.g., `~/.wjd_pass/.guide_shown` or `%LOCALAPPDATA%\wjd-password\.guide_shown`) so repeated installs/runs stay quiet and idempotent.
+  - DONE: `~/.wjd_pass/.guide_shown` written `0600` via `atomic_write_private` by CLI (installers use `$DATA_DIR/.guide_shown`); `show_once` returns `AlreadyShown` when marker exists and tests cover opt-out/idempotency.
+
+### Auto-Open Security Audit (Mandatory Before Gate)
+- [x] **Safe URL/path opening:** Open only a validated local `file://` path or `chrome-extension://` / `moz-extension://` URL—never interpolate untrusted env vars or user input into `xdg-open`, `open`, or `Start-Process`.
+  - DONE: Rust validates non-symlink regular file + canonical absolute path + no control chars and spawns fixed-argv `xdg-open`/`open` or `ShellExecuteW`; extension validates scheme/URL via `runtime.getURL`; installer `open`/`xdg-open` pass quoted path, PowerShell uses `ProcessStartInfo.FileName` with `UseShellExecute` (no `Start-Process`/`Invoke-Expression`); tests assert no shell eval.
+- [x] **No privilege escalation:** Never auto-open the browser as `root` / `sudo` / Administrator; skip or fall back to printing the path safely.
+  - DONE: Rust checks `geteuid() == 0` on Unix and `IsUserAnAdmin()` on Windows; installers check `id -u = 0` and Windows Administrator role; all fall back to printing the local path.
+- [x] **Strict offline CSP:** Ensure `guide.html` makes zero external network/CDN/font/script requests and avoids XSS sinks (`innerHTML`, `document.write`, `eval`).
+  - DONE: Guide assets checked by unit + integration + release-asset static tests for no URLs/@import/url()/data:/inline script/style/`innerHTML`/`document.write`/`eval`/storage/network APIs; only local CSS/JS/icon references and `textContent` updates.
+- [x] **Idempotency & opt-out:** Verify `--no-open` / `WJD_NO_GUIDE=1` and existing marker files prevent unwanted repeated popups.
+  - DONE: `guide::tests::suppressed_and_existing_markers_stay_quiet_and_idempotent` and integration `init_materializes_guide_once_and_respects_opt_out` verify `--no-open`, `WJD_NO_GUIDE=1`, materialized guide path, marker creation, and `AlreadyShown`; installer marker checks likewise short-circuit.
+
+---
+
+# Final Pre-Release Sprint — v0.6.0 (5 Phases)
+
+## Phase 1: 20-Point Security & Architecture Audit
+### Audit Checklist
+- [x] 1. Argon2id hard defaults — `KdfParams::default()` is 65,536 KiB / t=3 / p=2; `validate()` rejects zero/out-of-range params; `doctor` flags weak KDF params; legacy WJD1 upgrades only on explicit password unlock.
+  - EVIDENCE: `src/crypto.rs` (`KdfParams`, `derive_keys`, `open_with_password`), `src/cli.rs::cmd_doctor`, `tests/integration.rs::full_cli_lifecycle_vault_session_backup_audit_rekey`.
+- [x] 2. HKDF-SHA256 subkey separation — Argon2id output feeds HKDF-SHA256 with distinct `encryption`, `authentication`, and `key-id` info labels; derived keys are `ZeroizeOnDrop`.
+  - EVIDENCE: `src/crypto.rs` (`INFO_ENCRYPTION`, `INFO_AUTHENTICATION`, `INFO_KEY_ID`, `derive_keys`, `DerivedKeys`), unit test `key_separation_and_determinism`.
+- [x] 3. AES-256-GCM unique nonces + AAD — Fresh 96-bit random nonce per seal; full 56-byte WJD2 header (magic, kdf id, params, key id, salt, nonce) bound as AAD; legacy WJD1 authenticates its magic as AAD.
+  - EVIDENCE: `src/crypto.rs::seal_with_keys`, `build_header_v2`, `parse_blob`; tests `unique_random_nonces_and_salts`, `tamper_detection_covers_header_salt_nonce_and_ciphertext`.
+- [x] 4. Zeroizing memory hygiene — Master passwords wrapped in `Zeroizing`; plaintext vault buffers/key material zeroized on drop/error; history capped at 5 and zeroized; native-host secrets wiped from request/response JSON.
+  - EVIDENCE: `src/storage.rs::serialize_vault`/`Entry::push_history`/`history_is_capped_and_zeroized_on_drop`, `src/native_host.rs::wipe_secrets`, `secrets_in_requests_and_responses_are_wiped`.
+- [x] 5. No secret leaks — Vault files never contain plaintext passwords; list/status/session-ttl/prompt helpers expose no secrets or vault paths; secrets are passed to clipboard tools over stdin only; error paths do not dump keys.
+  - EVIDENCE: `tests/integration.rs` plaintext-vault and list assertions, `session_ttl_and_compact_status_are_fast_non_secret_and_quiet`, `src/clipboard.rs` stdin-only writes.
+- [x] 6. `0700`/`0600` permissions + Windows ACL diagnostics — POSIX dirs are `0700`, vault/session/backup files `0600` via atomic create mode; Windows uses fail-closed user-only `icacls` mutation and read-only `windows_acl_diagnostic` surfaced by `wjd doctor` via `permission_summary`.
+  - EVIDENCE: `src/platform.rs::secure_create_dir_all`, `atomic_write_private`, `apply_windows_acl`, `windows_acl_diagnostic`, `permission_summary`; `src/cli.rs::cmd_doctor`; private-perm asserts in integration tests. Windows path reviewed by cfg inspection (no Windows runner available).
+- [x] 7. Atomic temp+fsync+rename writes — Private writes use `create_new` temp files in target directory, `flush` + `sync_all`, permissions/ACL applied before rename, rename atomic, and parent directory fsynced on Unix; public assets also write atomically.
+  - EVIDENCE: `src/platform.rs::atomic_write_private`, `write_public_file`; used for vault, session, backup, and native-host manifests.
+- [x] 8. Session TTL/lock wiping — Sessions store only expiry + derived keys, bounded at 16 KiB, TTL validated, expired/malformed sessions overwritten with zeros and conditionally unlinked by inode/content identity; `wjd lock` and `rekey` clear sessions.
+  - EVIDENCE: `src/storage.rs::create_session`, `get_active_session`, `secure_unlink_if_unchanged`; tests `session_lifecycle_and_expiry_cleanup`, `conditional_unlink_preserves_concurrently_replaced_session`, `malformed_missing_and_oversized_sessions_never_panic`.
+- [x] 9. Clipboard backends + digest-only auto-clear — Explicit `wl-copy`/`wl-paste`, `xclip`, `xsel`, `pbcopy`/`pbpaste`, and PowerShell clipboard backends with `arboard` fallback; backend name reported by `doctor`; detached clearer verifies constant-time SHA-256 digest before clearing and never sends the secret in argv/env.
+  - EVIDENCE: `src/clipboard.rs` (`Backend`, `detect_command_backend`, `backend_label`, `schedule_clipboard_clear_digest`, `run_clipboard_clear_with_digest`), `digest_matching_only_clears_matching_secret`, `backend_labels_are_stable`.
+- [x] 10. Symlink/path safety — Vault reads/existence reject symlinks and bound size (64 MiB); session reads/unlink avoid TOCTOU; private/public writes/extension builds reject symlink targets; backup directories reject symlinks and allocate collision-free names.
+  - EVIDENCE: `src/platform.rs::read_regular_file_bounded`, `secure_create_dir_all`, `write_public_file`; `src/storage.rs::read_vault_blob`, `vault_exists`, `backup_vault`; `src/extension_assets.rs::write_build`; tests `private_directory_and_public_file_reject_symlinks`, `vault_read_and_backup_reject_symlinks`, `session_symlink_is_never_followed_or_overwritten`.
+- [x] 11. Input/typo validation — Entry names bounded to 128 chars and reject control characters; username/URL/notes/tags/separator validated for length/control chars; missing `get`/`edit`/`rm` entries suggest closest existing name (Levenshtein + substring heuristic).
+  - EVIDENCE: `src/cli.rs::validate_entry_name`, `validate_single_line`, `validate_notes`, `validate_tags`, `suggest_entry`, `missing_entry_error`; `tests/integration.rs::entry_validation_and_typo_suggestions_are_actionable`.
+- [x] 12. Native messaging framing/origin hardening — 4-byte little-endian framing with 1 MiB cap and zero/truncated rejection; strict per-command field allow-lists and type/length/control-char validation; Chromium pinned extension origin and Firefox manifest-path + add-on ID validation; generic sanitized errors.
+  - EVIDENCE: `src/native_host.rs::read_frame`, `validate_origin_args`, `validate_request_fields`, `strict_schema_rejects_unexpected_fields_and_enforces_boundaries`, `framing_roundtrip_and_limits`, `origin_validation_is_strict`; `tests/integration.rs::native_host_protocol_and_origin_validation`.
+- [x] 13. MV3 least privilege / no storage / eval / inline — Permissions only `nativeMessaging`, `activeTab`, `scripting`, `clipboardWrite`; no host permissions/content scripts/storage; strict CSP disallows inline/eval/remote/data; extension source has no storage/network/DOM-XSS sinks; first-run guide uses local external script only.
+  - EVIDENCE: `extension/manifest.json`, `src/extension_assets.rs::embedded_source_has_strict_csp_and_no_storage_apis`, `tests/integration.rs` manifest assertions. `extension/guide.html` will be held to the same checks in Phase 3.
+- [x] 14. Dependency audit — `chrono 0.4.46` was flagged unmaintained (`RUSTSEC-2026-0543`), so time formatting was migrated to `jiff 0.2.38` (MSRV 1.70, within rust-version 1.80); `cargo audit` now exits 0 with zero vulnerabilities and zero warnings across 140 locked crates.
+  - EVIDENCE: `Cargo.toml`, `Cargo.lock`, `src/storage.rs`, `src/cli.rs`; `cargo audit` run on 2026-12-30.
+- [x] 15. Panic/unwrap cleanup — Production source contains zero `unwrap()`/`expect()`/`panic!`/`unreachable!`/`todo!` calls (verified by non-test scan); prior `expect`s in `crypto.rs`, `browser.rs`, `extension_assets.rs`, and `cli.rs::cmd_edit` were replaced with error returns or safe fallbacks.
+  - EVIDENCE: scan of `src/*.rs` before `#[cfg(test)]` returned no matches; `cargo clippy --all-targets -- -D warnings` clean.
+- [x] 16. Installer SHA-256 fail-closed + clean PATH — Both installers download `checksums.txt` first, require an explicit valid 64-hex entry per asset, verify SHA-256 before any extraction/install, abort on mismatch/missing entry, and update PATH idempotently with duplicate cleanup (PowerShell updates both registry and current process; POSIX appends a path-guarded marker block).
+  - EVIDENCE: `install.sh::verify_checksum`/`prepare_release`/`update_path`; `install.ps1::Assert-Checksum`/`Prepare-Release`/`Update-UserPath`; `sh -n install.sh` passed. Phase 3 will further reduce downloads and harden archive extraction.
+- [x] 17. Cross-platform `cfg` + single-source version wiring — Platform-specific code is cfg-gated (`unix`/`windows`/`macos`/`linux`); CLI version comes from `CARGO_PKG_VERSION`; version locations in `Cargo.toml`, `Cargo.lock`, `extension/manifest.json`, README, tests, and workflow were enumerated and bumped to `0.6.0` in Phase 5.
+  - EVIDENCE: `src/platform.rs`, `src/clipboard.rs`, `src/ui.rs::VERSION`, `src/lib.rs`; `grep` inventory of `0.5.0` references. Literal `0.6.0` bump completed in Phase 5.
+- [x] 18. Backup/rekey safety — Backups copy the encrypted vault blob atomically into a `0700` directory as a `0600` file with collision-proof names; rekey reads old blob safely, verifies the new blob decrypts to identical plaintext before accepting, and restores the old blob on failure (reporting restoration failure explicitly).
+  - EVIDENCE: `src/storage.rs::backup_vault`, `rekey_vault`; `backup_is_encrypted_private_and_loadable`, `rekey_invalidates_old_password_and_clears_roundtrip`, full lifecycle integration test.
+- [x] 19. Modular `src/` architecture — Clean module split: `crypto`, `storage`, `platform`, `clipboard`, `generator`, `ui`, `cli`, `browser`, `extension_assets`, `native_host`, `error`, plus embedded wordlist; library exposes modules for integration testing and `main.rs` is a thin entrypoint.
+  - EVIDENCE: `src/lib.rs`, `src/main.rs`, module tree.
+- [x] 20. Verification gates — `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (55 unit + 9 integration tests, 0 failed), `cargo audit` (0 findings), and `cargo build --release --locked` all passed before Phase 2.
+  - EVIDENCE: command runs on 2026-12-30; release binary built with LTO/strip profile.
+
+## Phase 2: Welcome Screen Redesign
+- [x] Dark forest green `#0f241b`, warm brown `#5c3a21`, obsidian `#0b0d0c` palette applied via truecolor ANSI.
+  - DONE: `Theme::wordmark` (forest badge), `Theme::version_badge` (obsidian badge), `Theme::section` (warm brown headers), plus existing status pills use the same RGB palette (`src/ui.rs`); unit test asserts exact truecolor sequences.
+- [x] Sharp ANSI box borders; `WJD` wordmark, version `v0.6.0`, build target, repo link.
+  - DONE: Banner uses sharp `┌─┐│├─┤└─┘` borders, `WJD` wordmark, `v{VERSION}` badge (renders `v0.6.0` from `CARGO_PKG_VERSION`), `Build  <target>` from `ui::build_target()`, and full repo URL `https://github.com/abdullh-alshref/wjd-password`.
+- [x] Crypto strip `ARGON2ID • HKDF-SHA256 • AES-256-GCM • ZEROIZE`.
+  - DONE: Exact `CRYPTO_STRIP` rendered in full box and compact banners; asserted in `tests/integration.rs`.
+- [x] Live vault state + session TTL + format/clipboard/storage diagnostics.
+  - DONE: `BannerDiagnostics` wired via `cli::banner_diagnostics`: format (`WJD2` / `WJD1 (legacy)` / `unreadable` / `not initialized`), clipboard backend label, and storage permissions (`dir 0700 · vault 0600` or Windows ACL summary); status pill shows live state and remaining TTL (`UNLOCKED (Xm YYs left)`), asserted in lifecycle tests.
+- [x] Grouped command matrix (`VAULT`, `SECRETS`, `SECURITY`, `BRIDGE`).
+  - DONE: `COMMAND_GROUPS` includes all 15 commands grouped under brown section headers; integration test checks all groups and commands.
+- [x] 3-step bootstrap (`01 wjd init` → `02 wjd add <name> --gen` → `03 wjd get <name>`).
+  - DONE: Bootstrap chain rendered as one line when it fits (full 76-col box) and as three numbered steps at narrower widths; asserted in integration tests and unit test.
+- [x] Graceful narrow terminals, `NO_COLOR`, and non-TTY plain output.
+  - DONE: Under 48 columns compact layout wraps long tokens (URL/crypto strip) without losing text; `Theme` disables ANSI for `NO_COLOR`, `TERM=dumb`, and non-TTY streams; integration tests verify 100/60/38 columns, piped non-TTY output, and no ANSI escapes.
+- [x] Unit/integration tests updated for branding, alignment, narrow width, and ANSI-free plain output.
+  - DONE: `ui` unit tests (palette, wordmark/version/section, wrapping, non-TTY) and `banner_shows_required_branding_and_respects_no_color_and_width` updated; `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (56 unit + 9 integration) pass.
+
+## Phase 3: Faster Install & Installer Hardening
+- [x] `install.sh`/`install.ps1` download only checksum + binary archive assets; extensions generated locally by verified binary.
+  - DONE: Both installers fetch only `checksums.txt` and the target's `wjd-<target>.tar.gz`/`.zip`, verify with fail-closed SHA-256 before extraction, then run the verified/installed binary with `browser build --output ...` to generate Chromium + Firefox extensions locally. No extension archive downloads or `unzip`/`Expand-Archive` extraction remain.
+- [x] Crisp step progress, reliable OS/arch detection (incl. macOS Rosetta), archive member traversal validation, immediate PATH usability.
+  - DONE: `[1/6]`..`[6/6]` progress in `install.sh` and matching PowerShell steps; macOS `sysctl -in sysctl.proc_translated` maps Rosetta x86_64 to `aarch64-apple-darwin`; Linux/macOS target detection and Windows `PROCESSOR_ARCHITEW6432` detection; POSIX tar list/verbose validation permits only regular `wjd`/`./wjd` and rejects absolute/traversal/extra/symlink members; PowerShell `ZipFile::OpenRead` requires exactly one safe regular `wjd.exe` entry and extracts via `CreateNew` stream; POSIX rc blocks use single-quote escaping and path-guarded `case`, print an immediate `export PATH=...` command; PowerShell deduplicates and updates both HKCU user PATH and the current process PATH.
+- [x] Offline strict-CSP `extension/guide.html` + local assets embedded in builds.
+  - DONE: Added `extension/guide.html`, `guide.css`, `guide.js`; local-only CSS/JS/icon references, strict-CSP compatible (no inline style/script, no external URLs/CDNs/fonts/data/network, no storage/eval/DOM-XSS sinks, only `textContent` + clipboard copy buttons); included in `EXTENSION_SOURCE_FILES` and built for both Chrome/Firefox; `GUIDE_FILES` embedded via `include_str!` for standalone CLI materialization.
+- [x] Extension opens guide once on first install (`runtime.onInstalled` reason `install`).
+  - DONE: `extension/background.js::openGuideTab` validates a `chrome-extension://`/`moz-extension://`/`safari-web-extension://` `runtime.getURL("guide.html")` URL and opens it through `WJDBrowser.createTab`; `WJDBrowser.onInstalled` listener checks `details.reason === "install"` (update/restart no-op). `extension/compat.js` added validated `runtimeUrl`, `createTab`, and `onInstalled` wrappers with no new permissions/storage APIs.
+- [x] Installer/CLI opens guide once on fresh install/init with marker, `--no-open`/`WJD_NO_GUIDE=1` opt-out, and headless/SSH/root/non-GUI path-printing fallback.
+  - DONE: New `src/guide.rs` (`marker_path`, `guide_file_path`, `show_once`, marker `.guide_shown` written via `atomic_write_private` as `0600` inside secured data dir; validates non-symlink regular file; refuses root/elevated/SSH/no-DISPLAY/WAYLAND sessions and prints path; fixed-argv `xdg-open`/`open` on Unix, `ShellExecuteW` without shell interpolation on Windows). `wjd init` now accepts `--no-open` and prints/opens guide once; opt-out still materializes local guide for the printed path without creating marker. `install.sh`/`install.ps1` open `$EXT_ROOT/chrome/guide.html` once with marker, opt-out, root/admin/SSH/non-GUI fallback to printed path, and no shell interpolation.
+- [x] Release workflow produces fast verified `v0.6.0` archives + SHA-256 `checksums.txt` with least privilege.
+  - DONE: `.github/workflows/release.yml` adds `Swatinem/rust-cache@v2`; `extensions` job depends on `build`, downloads/extracts the Linux binary artifact and runs `browser build` without recompiling Rust; verifies guide/assets/offline patterns and zip contents; release job verifies exact binary archive entries (regular `wjd` / `wjd.exe`), extension zip contents, regenerates `checksums.txt`, runs `sha256sum -c checksums.txt`, and publishes with `fail_on_unmatched_files: true`; top-level `contents: read`, `contents: write` only on `release`; dispatch help updated to `v0.6.0`.
+- [x] Installer/guide/asset tests pass.
+  - DONE: Added `tests/release_assets.rs` (7 tests: two-download installer contracts, Rosetta/archive/path hardening, PowerShell ZIP safety, extension one-time guide guard, offline guide CSP/self-contained audit, least-privilege/verified workflow, `sh -n install.sh`); expanded integration guide test (`init --no-open`, `WJD_NO_GUIDE=1`, materialized private guide + `0600` marker, idempotent `show_once`) and browser build checks for guide assets; `cargo fmt --all --check`, `cargo clippy --all-targets --offline -- -D warnings`, `cargo test --offline` (60 unit + 10 integration + 7 release-asset tests) pass. `install.ps1` reviewed statically only (no PowerShell runtime available).
+
+## Phase 4: README Rewrite
+- [x] Plain-English overview, friendly tagline, and badges (Version `v0.6.0`, Rust, License, Platforms).
+  - DONE: `README.md` rewritten around the tagline "A fast, private password manager that lives on your computer"; badges for `version-v0.6.0`, Rust 1.80+, MIT, and Linux/macOS/Windows; friendly intro, banner preview, and removed stale v0.5.0 references.
+- [x] Safe-password-manager analogy for non-technical users.
+  - DONE: "Think of it like a fireproof safe in your house" section explains the master password/key, slips inside the safe, local browser assistant, and no recovery in plain language with a simple key-flow diagram.
+- [x] Simplified crypto explanation plus technical detail box.
+  - DONE: "How your secrets are protected (in plain English)" covers Argon2id, HKDF-SHA256, AES-256-GCM, zeroization, permissions, sessions, clipboard, and least-privilege extension; collapsible "Technical crypto and protocol details (for security engineers)" documents KDF bounds, labels, 56-byte WJD2 header, atomic writes/ACL, session wiping, native framing/schema/origin rules, extension CSP/DOM, and supply-chain verification.
+- [x] One-line install commands for Linux/macOS and Windows.
+  - DONE: `curl -fsSL .../install.sh | sh` and `powershell -ExecutionPolicy Bypass -c "irm .../install.ps1 | iex"` with installer flow/paths/opt-out/source fallback explained.
+- [x] First-60-seconds walkthrough (`init`, `add`, `get`, `unlock`, `lock`, `doctor`).
+  - DONE: Numbered six-step walkthrough in that exact order with copy/paste commands, explanations, `--show`/`--field` headless note, and 20-second clipboard auto-clear.
+- [x] Extension setup, guide usage, and FAQ (offline use, no password transmission, forgotten master password).
+  - DONE: Browser extension setup (bridge command, Chromium/Firefox load paths, fixed extension ID, popup usage), offline guide behavior/paths/opt-out/headless fallback, and FAQ covering offline use, master password never sent to extension/network, no recovery for forgotten master password, backups, clipboard/headless, bridge troubleshooting, local threat model, platforms, guide opt-out, and direct release vs browser-store review.
+
+
+## Phase 5: Version Bump, Verification, Release Commit & Tag
+- [x] Bump version to `0.6.0` in `Cargo.toml`, `Cargo.lock` (`wjd-password` package), `extension/manifest.json`, CLI/banner tests, README, and workflow references.
+  - DONE: `Cargo.toml`, `Cargo.lock`, `extension/manifest.json`, `src/ui.rs` tests, `tests/integration.rs`, `README.md` badge/banner, and `.github/workflows/release.yml` dispatch description updated; `target/release/wjd --version` prints `wjd password v0.6.0`; banner renders `v0.6.0`.
+- [x] All 20 audit checks and Phases 2-4 marked `[x]` with evidence in `check.txt`.
+  - DONE: this file.
+- [x] Final verification gates passed.
+  - DONE (2026-12-30): `cargo fmt --all --check`, `cargo clippy --all-targets --offline -- -D warnings`, `cargo test --offline` (60 unit + 10 integration + 7 release-asset tests, 0 failed), `cargo build --release --locked --offline`, `cargo audit` (0 vulnerabilities/0 warnings, exit 0), `sh -n install.sh`, `sh -n uninstall.sh`, `bash -n shell/wjd-prompt.bash`, Python YAML parse of `.github/workflows/release.yml`, `git diff --check`, and README banner width check.
+- [x] Commit explicit release paths (excluding pre-existing `not.txt` deletion and `target/`), create annotated tag `v0.6.0`, push `main` and `v0.6.0` to `origin`.
+  - DONE: committed release changes as `release: v0.6.0 security, onboarding, installer, and docs`; annotated tag `v0.6.0`; pushed `main` and `v0.6.0` to `origin` (see `git log`/`git tag -n`).

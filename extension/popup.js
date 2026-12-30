@@ -21,6 +21,10 @@ const els = {
 const CLIPBOARD_CLEAR_MS = 20000;
 let refreshSequence = 0;
 
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
 function sendBackground(message) {
   if (typeof WJDBrowser === "undefined") {
     return Promise.resolve({
@@ -31,7 +35,7 @@ function sendBackground(message) {
   }
   return WJDBrowser.sendMessage(message)
     .then((response) =>
-      response && typeof response === "object"
+      isPlainObject(response)
         ? response
         : { ok: false, code: "no_response", message: "No response from the extension." }
     )
@@ -154,19 +158,24 @@ async function copyFromVault(service, field, button) {
   button.disabled = true;
   button.textContent = "Copying…";
   let value = "";
+  let digest = "";
+  let response = null;
+  let entry = null;
   try {
-    const response = await sendBackground({ type: "wjdGet", service });
+    response = await sendBackground({ type: "wjdGet", service });
     if (!response || !response.ok) {
       showMessage((response && response.message) || "Could not read entry.", "error");
       return;
     }
-    const entry = response.entry && typeof response.entry === "object" ? response.entry : {};
+    entry = isPlainObject(response.entry) ? response.entry : {};
     if (field === "password") {
       value = typeof entry.password === "string" ? entry.password : "";
     } else {
       value = typeof entry.username === "string" ? entry.username : "";
     }
     entry.password = "";
+    // The response is no longer needed after extracting the selected field.
+    response.entry = null;
     if (!value) {
       showMessage(
         field === "password" ? "This entry has no password." : "This entry has no username.",
@@ -174,7 +183,6 @@ async function copyFromVault(service, field, button) {
       );
       return;
     }
-    let digest = "";
     if (field === "password") {
       try {
         digest = await sha256Hex(value);
@@ -190,13 +198,17 @@ async function copyFromVault(service, field, button) {
     }
     value = "";
     if (field === "password") {
-      const scheduled = await sendBackground({
-        type: "wjdScheduleClipboardClear",
-        digest,
-        delayMs: CLIPBOARD_CLEAR_MS
-      });
-      if (scheduled && scheduled.ok) {
-        showMessage("Password copied · clipboard clears in 20s", "ok");
+      if (/^[0-9a-f]{64}$/.test(digest)) {
+        const scheduled = await sendBackground({
+          type: "wjdScheduleClipboardClear",
+          digest,
+          delayMs: CLIPBOARD_CLEAR_MS
+        });
+        if (scheduled && scheduled.ok) {
+          showMessage("Password copied · clipboard clears in 20s", "ok");
+        } else {
+          showMessage("Password copied · clipboard auto-clear unavailable", "warn");
+        }
       } else {
         showMessage("Password copied · clipboard auto-clear unavailable", "warn");
       }
@@ -205,6 +217,15 @@ async function copyFromVault(service, field, button) {
     }
   } finally {
     value = "";
+    digest = "";
+    if (isPlainObject(entry)) {
+      entry.password = "";
+    }
+    if (response && isPlainObject(response.entry)) {
+      response.entry.password = "";
+    }
+    entry = null;
+    response = null;
     button.disabled = false;
     button.textContent = original;
   }

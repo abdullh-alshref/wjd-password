@@ -13,6 +13,51 @@
         ? chrome
         : null;
 
+  const AUTOFILL_FIELDS = ["type", "username", "password", "origin"];
+
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function wipeMessagePassword(message) {
+    if (isPlainObject(message) && typeof message.password === "string") {
+      message.password = "";
+    }
+  }
+
+  function isValidAutofillMessage(message) {
+    if (!isPlainObject(message) || message.type !== "wjdAutofill") {
+      return false;
+    }
+    if (!Object.keys(message).every((key) => AUTOFILL_FIELDS.includes(key))) {
+      return false;
+    }
+    return (
+      typeof message.username === "string" &&
+      typeof message.password === "string" &&
+      typeof message.origin === "string"
+    );
+  }
+
+  function isExtensionSender(sender) {
+    if (!isPlainObject(sender) || !api || !api.runtime || !api.runtime.id) {
+      return false;
+    }
+    if (sender.id !== api.runtime.id) {
+      return false;
+    }
+    if (
+      typeof api.runtime.getURL === "function" &&
+      typeof sender.url === "string"
+    ) {
+      const baseUrl = api.runtime.getURL("");
+      if (baseUrl && !sender.url.startsWith(baseUrl)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   function siteOrigin(raw) {
     if (typeof raw !== "string" || !raw.trim()) {
       return "";
@@ -176,54 +221,73 @@
 
   if (api && api.runtime && api.runtime.onMessage) {
     api.runtime.onMessage.addListener((message, sender, sendResponse) => {
-      if (!message || typeof message !== "object") {
+      if (!isPlainObject(message)) {
         return false;
       }
-      if (sender && sender.id && api.runtime.id && sender.id !== api.runtime.id) {
-        if (typeof message.password === "string") {
-          message.password = "";
-        }
+      if (!isExtensionSender(sender)) {
+        wipeMessagePassword(message);
         return false;
       }
-      if (message.type === "wjdAutofill") {
-        const username = typeof message.username === "string" ? message.username : "";
-        let password = typeof message.password === "string" ? message.password : "";
-        const expectedOrigin = typeof message.origin === "string" ? message.origin : "";
-        const actualOrigin = siteOrigin(window.location.href);
+      if (message.type !== "wjdAutofill") {
+        wipeMessagePassword(message);
+        return false;
+      }
+      if (!isValidAutofillMessage(message)) {
+        wipeMessagePassword(message);
+        sendResponse({
+          ok: false,
+          code: "invalid_request",
+          message: "Malformed autofill request."
+        });
+        return false;
+      }
+      const username = message.username;
+      let password = message.password;
+      const expectedOrigin = message.origin;
+      const actualOrigin = siteOrigin(window.location.href);
+      message.username = "";
+      message.password = "";
+      message.origin = "";
+      if (window.top !== window) {
+        password = "";
+        sendResponse({
+          ok: false,
+          code: "unsupported_frame",
+          message: "Autofill only runs in the top-level page."
+        });
+        return false;
+      }
+      if (!expectedOrigin || !actualOrigin || expectedOrigin !== actualOrigin) {
+        password = "";
+        sendResponse({
+          ok: false,
+          code: "origin_mismatch",
+          message: "This page does not match the saved site."
+        });
+        return false;
+      }
+      if (!password) {
+        sendResponse({
+          ok: false,
+          code: "empty_password",
+          message: "No password was provided."
+        });
+        return false;
+      }
+      let result;
+      try {
+        result = autofill(username, password);
+      } catch (error) {
+        result = {
+          ok: false,
+          code: "autofill_failed",
+          message: "Could not fill the login form on this page."
+        };
+      } finally {
+        password = "";
         message.password = "";
-        if (!expectedOrigin || !actualOrigin || expectedOrigin !== actualOrigin) {
-          password = "";
-          sendResponse({
-            ok: false,
-            code: "origin_mismatch",
-            message: "This page does not match the saved site."
-          });
-          return false;
-        }
-        if (!password) {
-          sendResponse({
-            ok: false,
-            code: "empty_password",
-            message: "No password was provided."
-          });
-          return false;
-        }
-        let result;
-        try {
-          result = autofill(username, password);
-        } catch (error) {
-          result = {
-            ok: false,
-            code: "autofill_failed",
-            message: "Could not fill the login form on this page."
-          };
-        } finally {
-          password = "";
-          message.password = "";
-        }
-        sendResponse(result);
-        return false;
       }
+      sendResponse(result);
       return false;
     });
   }

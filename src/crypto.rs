@@ -153,8 +153,11 @@ impl DerivedKeys {
 }
 
 fn key_id_from_auth_key(auth_key: &[u8; KEY_LEN]) -> [u8; KEY_ID_LEN] {
-    let mut mac = <HmacSha256 as Mac>::new_from_slice(auth_key)
-        .expect("HMAC-SHA256 accepts keys of any length");
+    // HMAC-SHA256 accepts keys of every length; handle the error branch without
+    // panicking so a hypothetical failure can never abort the process.
+    let Ok(mut mac) = <HmacSha256 as Mac>::new_from_slice(auth_key) else {
+        return [0u8; KEY_ID_LEN];
+    };
     mac.update(INFO_KEY_ID);
     let digest = mac.finalize().into_bytes();
     let mut key_id = [0u8; KEY_ID_LEN];

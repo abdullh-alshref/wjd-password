@@ -11,6 +11,7 @@ pub mod crypto;
 pub mod error;
 pub mod extension_assets;
 pub mod generator;
+pub mod guide;
 pub mod native_host;
 pub mod platform;
 pub mod storage;

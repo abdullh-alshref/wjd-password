@@ -11,6 +11,9 @@
       : null;
 
   function call(method, thisArg, args) {
+    if (typeof method !== "function") {
+      return Promise.reject(new Error("Browser extension API is unavailable."));
+    }
     if (isFirefox) {
       try {
         return Promise.resolve(method.apply(thisArg, args));
@@ -60,35 +63,76 @@
     return api;
   }
 
+  function invoke(namespace, method, args) {
+    let current;
+    try {
+      current = requireApi();
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    const owner = current[namespace];
+    if (!owner || typeof owner[method] !== "function") {
+      return Promise.reject(new Error("Browser extension API is unavailable."));
+    }
+    return call(owner[method], owner, args);
+  }
+
   const WJDBrowser = {
     api,
     isFirefox: Boolean(isFirefox),
     sendMessage(message) {
-      const current = requireApi();
-      return call(current.runtime.sendMessage, current.runtime, [message]);
+      return invoke("runtime", "sendMessage", [message]);
     },
     sendNativeMessage(host, message) {
-      const current = requireApi();
-      return call(current.runtime.sendNativeMessage, current.runtime, [
-        host,
-        message
-      ]);
+      return invoke("runtime", "sendNativeMessage", [host, message]);
     },
     queryTabs(query) {
-      const current = requireApi();
-      return call(current.tabs.query, current.tabs, [query]);
+      return invoke("tabs", "query", [query]);
     },
     getTab(tabId) {
-      const current = requireApi();
-      return call(current.tabs.get, current.tabs, [tabId]);
+      return invoke("tabs", "get", [tabId]);
     },
-    sendTabMessage(tabId, message) {
-      const current = requireApi();
-      return call(current.tabs.sendMessage, current.tabs, [tabId, message]);
+    sendTabMessage(tabId, message, options) {
+      const args =
+        options === undefined ? [tabId, message] : [tabId, message, options];
+      return invoke("tabs", "sendMessage", args);
     },
     executeScript(details) {
-      const current = requireApi();
-      return call(current.scripting.executeScript, current.scripting, [details]);
+      return invoke("scripting", "executeScript", [details]);
+    },
+    runtimeUrl(path) {
+      if (typeof path !== "string" || !/^[A-Za-z0-9._-]+$/.test(path)) {
+        return "";
+      }
+      try {
+        const current = requireApi();
+        if (!current.runtime || typeof current.runtime.getURL !== "function") {
+          return "";
+        }
+        return current.runtime.getURL(path);
+      } catch (error) {
+        return "";
+      }
+    },
+    createTab(url) {
+      return invoke("tabs", "create", [{ url }]);
+    },
+    onInstalled(listener) {
+      try {
+        const current = requireApi();
+        if (
+          typeof listener !== "function" ||
+          !current.runtime ||
+          !current.runtime.onInstalled ||
+          typeof current.runtime.onInstalled.addListener !== "function"
+        ) {
+          return false;
+        }
+        current.runtime.onInstalled.addListener(listener);
+        return true;
+      } catch (error) {
+        return false;
+      }
     }
   };
 
