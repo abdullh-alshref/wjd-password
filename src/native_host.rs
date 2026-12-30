@@ -185,7 +185,7 @@ fn wipe_secrets(value: &mut Value) {
 }
 
 fn has_control_chars(value: &str) -> bool {
-    value.chars().any(|ch| (ch as u32) < 32 || ch == '\u{7f}')
+    value.chars().any(char::is_control)
 }
 
 fn string_field(
@@ -528,6 +528,18 @@ fn save_entry(payload: &Value, paths: &DataPaths) -> HostResult<Value> {
         MAX_PASSWORD_LEN,
         true,
     )?);
+    if has_control_chars(&username) {
+        return Err(HostError::new(
+            "invalid_request",
+            "Username must not contain control characters.",
+        ));
+    }
+    if has_control_chars(&password) {
+        return Err(HostError::new(
+            "invalid_request",
+            "Password must not contain control characters.",
+        ));
+    }
     let url = clean_url(&string_field(payload, "url", "", MAX_URL_LEN, true)?)?;
     if service.is_empty() {
         service = service_from_url(&url)?;
@@ -1293,6 +1305,77 @@ mod tests {
         );
         assert_eq!(max_url.chars().count(), MAX_URL_LEN);
         assert_eq!(over_url.chars().count(), MAX_URL_LEN + 1);
+    }
+
+    #[test]
+    fn save_entry_accepts_special_characters_and_rejects_control_characters() {
+        let (dir, paths) = paths_and_vault(true);
+        let special_username = "u%&!$`'\"\\ name";
+        let special_password = "P%&!$`'\"\\ ; $(touch nope)";
+        let saved = handle_request(
+            &json!({
+                "cmd": "save",
+                "service": "special.test",
+                "username": special_username,
+                "password": special_password,
+                "url": "https://special.test/login"
+            }),
+            &paths,
+        );
+        assert_eq!(saved["ok"], true);
+        assert!(!saved.to_string().contains(special_password));
+        let got = handle_request(&json!({"cmd": "get", "service": "special.test"}), &paths);
+        assert_eq!(got["entry"]["username"], special_username);
+        assert_eq!(got["entry"]["password"], special_password);
+        assert!(!dir.path().join("nope").exists());
+
+        for bad in [
+            "\u{0000}",
+            "line\nbreak",
+            "carriage\rreturn",
+            "tab\tchar",
+            "\u{007f}",
+        ] {
+            let username_response = handle_request(
+                &json!({
+                    "cmd": "save",
+                    "service": "bad-user.test",
+                    "username": format!("user{bad}name"),
+                    "password": "Valid-Pass-1!",
+                    "url": "https://bad-user.test"
+                }),
+                &paths,
+            );
+            assert_eq!(
+                username_response["code"], "invalid_request",
+                "username {bad:?}"
+            );
+            assert!(!username_response.to_string().contains("Valid-Pass-1!"));
+
+            let password_response = handle_request(
+                &json!({
+                    "cmd": "save",
+                    "service": "bad-pass.test",
+                    "username": "user",
+                    "password": format!("Valid{bad}Pass"),
+                    "url": "https://bad-pass.test"
+                }),
+                &paths,
+            );
+            assert_eq!(
+                password_response["code"], "invalid_request",
+                "password {bad:?}"
+            );
+            assert!(!password_response.to_string().contains("Valid"));
+            assert_eq!(
+                handle_request(&json!({"cmd": "get", "service": "bad-user.test"}), &paths)["code"],
+                "not_found"
+            );
+            assert_eq!(
+                handle_request(&json!({"cmd": "get", "service": "bad-pass.test"}), &paths)["code"],
+                "not_found"
+            );
+        }
     }
 
     #[test]

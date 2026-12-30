@@ -1,11 +1,11 @@
 #!/bin/sh
-# wjd password — one-command installer for Linux and macOS.
+# wjd password — zero-dependency one-command installer for Linux and macOS.
 #
-# Downloads only checksums.txt and the prebuilt release binary archive from
-# GitHub, verifies SHA-256 before extraction, installs per-user (never uses
-# sudo), builds both browser extensions locally from the verified binary,
-# updates PATH idempotently, registers the native messaging host, and opens
-# the offline onboarding guide once on a fresh install.
+# Downloads the prebuilt standalone release archive and checksums.txt from
+# GitHub, verifies SHA-256 fail-closed, validates the archive member allowlist
+# before extraction, installs the binary and bundled extension/guide assets
+# per-user without sudo, updates PATH idempotently, registers the native
+# messaging host, and opens the offline guide once on a fresh install.
 
 set -eu
 umask 077
@@ -14,43 +14,47 @@ REPO="abdullh-alshref/wjd-password"
 RELEASE_BASE="https://github.com/$REPO/releases/latest/download"
 
 INSTALL_DIR=${WJD_INSTALL_DIR:-"$HOME/.local/bin"}
-EXT_ROOT=${WJD_EXTENSION_DIR:-"$HOME/.local/share/wjd-password/extension"}
+SHARE_DIR=${WJD_SHARE_DIR:-"$HOME/.local/share/wjd-password"}
+EXT_ROOT=${WJD_EXTENSION_DIR:-"$SHARE_DIR/extension"}
 DATA_DIR=${WJD_HOME:-"$HOME/.wjd_pass"}
-FROM_SOURCE=0
 NO_OPEN=0
 TMP_DIR=""
-TARGET=""
 OS_NAME=""
 ARCH_NAME=""
+TARGET_CANDIDATES=""
+TARGET=""
 RELEASE_ASSET=""
-STAGED_RELEASE_BINARY=""
-BUILT_BINARY=""
+PKG_DIR=""
 
 usage() {
     cat <<'EOF'
-Usage: install.sh [--from-source] [--no-open] [--help]
+Usage: install.sh [--no-open] [--help]
 
-Installs the latest wjd release without Rust, Cargo, Python, build tools, or
-administrator rights:
+Installs the latest prebuilt wjd release without Rust, Cargo, compilers,
+Python, build tools, or administrator rights:
   binary    -> ~/.local/bin/wjd
   extension -> ~/.local/share/wjd-password/extension/{chrome,firefox}
+  guide     -> ~/.local/share/wjd-password/guide.html (+ guide assets)
 
-Only checksums.txt and the prebuilt binary archive are downloaded. Every
-downloaded asset is verified against the release's SHA-256 checksums.txt
-before extraction, and the verified binary builds both extensions locally.
-The offline quick-start guide opens once on a fresh install.
+Only checksums.txt and the matching standalone archive are downloaded. The
+archive's SHA-256 is verified before extraction and every archive member is
+validated against a strict allowlist. The archive already contains the
+extension builds, guide assets, README, and LICENSE; no local compilation is
+performed. The offline guide opens once on a fresh install.
+
+On Linux x86_64 the static musl archive is preferred so the binary runs across
+glibc and musl distributions; the gnu archive is used only if the musl asset is
+not published for the current release.
 
 Options:
-  --from-source   Build from the local source checkout with Cargo instead of
-                  downloading a release (respects CARGO_TARGET_DIR).
   --no-open       Do not open the offline guide after installation.
   -h, --help      Show this help.
 
 Environment overrides:
-  WJD_INSTALL_DIR    Override the binary install directory.
+  WJD_INSTALL_DIR    Override the binary install directory (~/.local/bin).
+  WJD_SHARE_DIR      Override the shared assets directory (~/.local/share/wjd-password).
   WJD_EXTENSION_DIR  Override the browser extension install directory.
   WJD_HOME           Override the vault data directory (~/.wjd_pass).
-  CARGO_TARGET_DIR   Used when building from source.
   WJD_NO_GUIDE=1     Do not open the offline guide after installation.
 EOF
 }
@@ -78,70 +82,14 @@ trap 'exit 1' HUP INT TERM
 
 for arg in "$@"; do
     case "$arg" in
-        --from-source) FROM_SOURCE=1 ;;
         --no-open) NO_OPEN=1 ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $arg (try --help)" ;;
     esac
 done
 
-SCRIPT_DIR=""
-if [ -n "${0:-}" ] && [ -f "$0" ]; then
-    SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || SCRIPT_DIR=""
-fi
-
-find_repo_root() {
-    candidate_pwd=$(pwd)
-    for candidate in "$candidate_pwd" "$SCRIPT_DIR"; do
-        if [ -n "$candidate" ] && [ -f "$candidate/Cargo.toml" ]; then
-            printf '%s\n' "$candidate"
-            return 0
-        fi
-    done
-    return 1
-}
-
-ensure_cargo() {
-    if ! command -v cargo >/dev/null 2>&1; then
-        if [ -f "${CARGO_HOME:-$HOME/.cargo}/env" ]; then
-            # shellcheck disable=SC1091
-            . "${CARGO_HOME:-$HOME/.cargo}/env"
-        fi
-    fi
-    command -v cargo >/dev/null 2>&1 || die "Rust/Cargo was not found. Re-run without --from-source to download a prebuilt release, or install Rust from https://rustup.rs."
-}
-
-build_from_source() {
-    repo_dir=$(find_repo_root) || die "Cannot build from source: Cargo.toml was not found. Run this script from the wjd-password repository."
-    ensure_cargo
-    say "Building wjd password from source (optimized release)..."
-    manifest="$repo_dir/Cargo.toml"
-    if [ -f "$repo_dir/Cargo.lock" ]; then
-        cargo build --release --locked --manifest-path "$manifest" || die "cargo build failed."
-    else
-        cargo build --release --manifest-path "$manifest" || die "cargo build failed."
-    fi
-    target_dir=${CARGO_TARGET_DIR:-"$repo_dir/target"}
-    case "$target_dir" in
-        /*) ;;
-        *) target_dir="$(pwd)/$target_dir" ;;
-    esac
-    BUILT_BINARY="$target_dir/release/wjd"
-    [ -f "$BUILT_BINARY" ] || die "Release binary not found at $BUILT_BINARY"
-}
-
-try_source_fallback() {
-    reason=$1
-    if find_repo_root >/dev/null 2>&1; then
-        say "$reason; falling back to building from source."
-        build_from_source
-    else
-        die "$reason and no source checkout was found. Install Rust from https://rustup.rs, clone https://github.com/$REPO.git, and run ./install.sh --from-source."
-    fi
-}
-
 detect_target() {
-    TARGET=""
+    TARGET_CANDIDATES=""
     OS_NAME=$(uname -s 2>/dev/null || printf 'unknown')
     ARCH_NAME=$(uname -m 2>/dev/null || printf 'unknown')
     case "$OS_NAME" in
@@ -156,10 +104,10 @@ detect_target() {
             fi
             case "$ARCH_NAME" in
                 arm64|aarch64)
-                    TARGET="aarch64-apple-darwin"
+                    TARGET_CANDIDATES="aarch64-apple-darwin"
                     ;;
                 x86_64|amd64)
-                    TARGET="x86_64-apple-darwin"
+                    TARGET_CANDIDATES="x86_64-apple-darwin"
                     ;;
                 *)
                     return 1
@@ -169,7 +117,9 @@ detect_target() {
         Linux)
             case "$ARCH_NAME" in
                 x86_64|amd64)
-                    TARGET="x86_64-unknown-linux-gnu"
+                    # Prefer the fully static musl build; fall back to gnu only
+                    # if the musl archive is absent for the release.
+                    TARGET_CANDIDATES="x86_64-unknown-linux-musl x86_64-unknown-linux-gnu"
                     ;;
                 *)
                     return 1
@@ -250,16 +200,30 @@ verify_checksum() {
     expected=$(awk -v name="$asset" '
         {
             gsub(/\r$/, "")
+            if ($0 ~ /^[[:space:]]*$/) next
+            if (NF < 2) next
             hash = $1
             fname = $2
             sub(/^\*/, "", fname)
             if (fname == name) {
-                print tolower(hash)
-                exit
+                count++
+                value = tolower(hash)
+            }
+        }
+        END {
+            if (count == 0) {
+                print "MISSING"
+            } else if (count > 1) {
+                print "DUPLICATE"
+            } else {
+                print value
             }
         }
     ' "$checksums")
-    [ -n "$expected" ] || die "No checksum entry for $asset in checksums.txt. Aborting."
+    case "$expected" in
+        MISSING) die "No checksum entry for $asset in checksums.txt. Aborting." ;;
+        DUPLICATE) die "Duplicate checksum entries for $asset in checksums.txt. Aborting." ;;
+    esac
     if ! printf '%s' "$expected" | grep -Eq '^[0-9a-f]{64}$'; then
         die "Invalid checksum entry for $asset in checksums.txt. Aborting."
     fi
@@ -276,24 +240,51 @@ validate_tar_members() {
     member_list=$(tar -tzf "$archive" 2>/dev/null) || die "Could not read archive $archive."
     [ -n "$member_list" ] || die "Release archive $archive is empty."
     if ! printf '%s\n' "$member_list" | awk '
-        BEGIN { ok = 1; saw_wjd = 0 }
+        function allowed(name) {
+            if (name == "wjd" || name == "README.md" || name == "LICENSE" ||
+                name == "guide.html" || name == "guide.css" || name == "guide.js") return 1
+            if (name ~ /^icons\/icon(\.svg|(16|32|48|128)\.png)$/) return 1
+            if (name ~ /^extension\/(chrome|firefox)\/(manifest\.json|compat\.js|background\.js|content\.js|popup\.html|popup\.css|popup\.js|guide\.html|guide\.css|guide\.js)$/) return 1
+            if (name ~ /^extension\/(chrome|firefox)\/icons\/icon(\.svg|(16|32|48|128)\.png)$/) return 1
+            return 0
+        }
+        BEGIN {
+            required["wjd"] = 1
+            required["README.md"] = 1
+            required["LICENSE"] = 1
+            required["guide.html"] = 1
+            required["guide.css"] = 1
+            required["guide.js"] = 1
+            required["icons/icon128.png"] = 1
+            required["extension/chrome/manifest.json"] = 1
+            required["extension/chrome/guide.html"] = 1
+            required["extension/chrome/guide.js"] = 1
+            required["extension/chrome/icons/icon128.png"] = 1
+            required["extension/firefox/manifest.json"] = 1
+            required["extension/firefox/guide.html"] = 1
+            required["extension/firefox/guide.js"] = 1
+            required["extension/firefox/icons/icon128.png"] = 1
+            ok = 1
+        }
         {
-            if ($0 == "wjd" || $0 == "./wjd") {
-                saw_wjd = 1
-                next
+            if (!allowed($0)) {
+                print "unexpected archive member: " $0 > "/dev/stderr"
+                ok = 0
+            } else {
+                seen[$0] = 1
             }
-            print "unexpected archive member: " $0 > "/dev/stderr"
-            ok = 0
         }
         END {
-            if (!saw_wjd) {
-                print "archive does not contain wjd" > "/dev/stderr"
-                ok = 0
+            for (name in required) {
+                if (!(name in seen)) {
+                    print "archive is missing required member: " name > "/dev/stderr"
+                    ok = 0
+                }
             }
             exit (ok ? 0 : 1)
         }
     '; then
-        die "Refusing to extract unexpected or unsafe archive contents from $archive."
+        die "Refusing to extract unsafe or incomplete archive contents from $archive."
     fi
     verbose_list=$(tar -tvzf "$archive" 2>/dev/null) || die "Could not inspect archive $archive."
     if ! printf '%s\n' "$verbose_list" | awk '
@@ -308,45 +299,61 @@ validate_tar_members() {
     fi
 }
 
-extract_binary() {
+extract_package() {
     archive=$1
     validate_tar_members "$archive"
-    mkdir -p "$TMP_DIR/bin"
-    tar -xzf "$archive" -C "$TMP_DIR/bin" || die "Could not extract $archive."
-    [ -f "$TMP_DIR/bin/wjd" ] && [ ! -L "$TMP_DIR/bin/wjd" ] ||
-        die "Release archive $archive did not contain a regular wjd binary."
-    chmod 0755 "$TMP_DIR/bin/wjd"
+    mkdir -p "$TMP_DIR/package"
+    tar -xzf "$archive" -C "$TMP_DIR/package" || die "Could not extract $archive."
+    PKG_DIR="$TMP_DIR/package"
+    for required in \
+        wjd README.md LICENSE guide.html guide.css guide.js \
+        icons/icon128.png \
+        extension/chrome/manifest.json \
+        extension/chrome/guide.html \
+        extension/chrome/guide.js \
+        extension/chrome/icons/icon128.png \
+        extension/firefox/manifest.json \
+        extension/firefox/guide.html \
+        extension/firefox/guide.js \
+        extension/firefox/icons/icon128.png; do
+        [ -f "$PKG_DIR/$required" ] && [ ! -L "$PKG_DIR/$required" ] ||
+            die "Release archive is missing regular required file: $required"
+    done
+    chmod 0755 "$PKG_DIR/wjd"
 }
 
 prepare_release() {
-    RELEASE_ASSET="wjd-$TARGET.tar.gz"
     checksums="$TMP_DIR/checksums.txt"
-    binary_archive="$TMP_DIR/$RELEASE_ASSET"
-
     rc=0
     download_release_asset "checksums.txt" "$checksums" || rc=$?
     if [ "$rc" -eq 2 ]; then
-        return 2
+        die "No published release was found (checksums.txt missing at $RELEASE_BASE)."
     fi
     if [ "$rc" -ne 0 ]; then
         die "Could not download checksums.txt from $RELEASE_BASE (network error)."
     fi
 
-    rc=0
-    download_release_asset "$RELEASE_ASSET" "$binary_archive" || rc=$?
-    if [ "$rc" -eq 2 ]; then
-        return 2
-    fi
-    if [ "$rc" -ne 0 ]; then
-        die "Could not download $RELEASE_ASSET from $RELEASE_BASE (network error)."
-    fi
-    say "  downloaded checksums.txt and $RELEASE_ASSET"
-
-    # Mandatory integrity gate: verify before any extraction or installation.
-    verify_checksum "$binary_archive" "$RELEASE_ASSET" "$checksums"
-    extract_binary "$binary_archive"
-    STAGED_RELEASE_BINARY="$TMP_DIR/bin/wjd"
-    return 0
+    for candidate in $TARGET_CANDIDATES; do
+        asset="wjd-$candidate.tar.gz"
+        archive="$TMP_DIR/$asset"
+        rc=0
+        download_release_asset "$asset" "$archive" || rc=$?
+        if [ "$rc" -eq 2 ]; then
+            say "  prebuilt archive $asset is not published for this release; trying next target"
+            continue
+        fi
+        if [ "$rc" -ne 0 ]; then
+            die "Could not download $asset from $RELEASE_BASE (network error)."
+        fi
+        say "  downloaded checksums.txt and $asset"
+        # Mandatory integrity gate: verify before extraction or installation.
+        verify_checksum "$archive" "$asset" "$checksums"
+        extract_package "$archive"
+        TARGET="$candidate"
+        RELEASE_ASSET="$asset"
+        return 0
+    done
+    die "No prebuilt release archive exists for this platform (tried: $TARGET_CANDIDATES)."
 }
 
 validate_safe_path() {
@@ -359,7 +366,6 @@ validate_safe_path() {
 }
 
 install_binary() {
-    source_binary=$1
     validate_safe_path "Install directory" "$INSTALL_DIR"
     mkdir -p "$INSTALL_DIR" || die "Could not create install directory: $INSTALL_DIR"
     INSTALL_DIR=$(CDPATH= cd -- "$INSTALL_DIR" && pwd -P) ||
@@ -367,7 +373,7 @@ install_binary() {
     validate_safe_path "Install directory" "$INSTALL_DIR"
     tmp_dest=$(mktemp "$INSTALL_DIR/.wjd.tmp.XXXXXX") ||
         die "Could not create a temporary file in $INSTALL_DIR"
-    if ! cp "$source_binary" "$tmp_dest"; then
+    if ! cp "$PKG_DIR/wjd" "$tmp_dest"; then
         rm -f -- "$tmp_dest"
         die "Could not copy wjd binary into $INSTALL_DIR"
     fi
@@ -378,24 +384,87 @@ install_binary() {
     say "  installed binary: $INSTALL_DIR/wjd"
 }
 
-install_extension() {
+copy_public_file() {
+    src=$1
+    dst=$2
+    parent=$(dirname -- "$dst")
+    mkdir -p "$parent" || die "Could not create asset directory: $parent"
+    if [ -L "$dst" ]; then
+        die "Refusing to overwrite symbolic link: $dst"
+    fi
+    if [ -e "$dst" ] && [ ! -f "$dst" ]; then
+        die "Refusing to overwrite non-regular file: $dst"
+    fi
+    tmp_asset=$(mktemp "$parent/.wjd.asset.XXXXXX") ||
+        die "Could not create temporary asset file in $parent"
+    if ! cp "$src" "$tmp_asset" || ! chmod 0644 "$tmp_asset" || ! mv -f -- "$tmp_asset" "$dst"; then
+        rm -f -- "$tmp_asset"
+        die "Could not install asset file: $dst"
+    fi
+}
+
+replace_public_dir() {
+    src=$1
+    dst=$2
+    parent=$(dirname -- "$dst")
+    mkdir -p "$parent" || die "Could not create asset directory: $parent"
+    if [ -L "$dst" ]; then
+        die "Refusing to replace symbolic link: $dst"
+    fi
+    if [ -e "$dst" ] && [ ! -d "$dst" ]; then
+        die "Refusing to replace non-directory asset path: $dst"
+    fi
+    staging=$(mktemp -d "$parent/.wjd-asset.XXXXXX") ||
+        die "Could not create staging directory in $parent"
+    if ! cp -R "$src/." "$staging/" || ! chmod -R u+rwX,go+rX "$staging"; then
+        rm -rf -- "$staging"
+        die "Could not stage asset directory: $dst"
+    fi
+    if [ -e "$dst" ] && ! rm -rf -- "$dst"; then
+        rm -rf -- "$staging"
+        die "Could not replace asset directory: $dst"
+    fi
+    if ! mv -- "$staging" "$dst"; then
+        rm -rf -- "$staging"
+        die "Could not install asset directory: $dst"
+    fi
+}
+
+install_assets() {
+    validate_safe_path "Share directory" "$SHARE_DIR"
     validate_safe_path "Extension directory" "$EXT_ROOT"
+    if [ -L "$SHARE_DIR" ]; then
+        die "Share directory must not be a symbolic link: $SHARE_DIR"
+    fi
+    if [ -e "$SHARE_DIR" ] && [ ! -d "$SHARE_DIR" ]; then
+        die "Share path is not a directory: $SHARE_DIR"
+    fi
+    mkdir -p "$SHARE_DIR" || die "Could not create share directory: $SHARE_DIR"
+    SHARE_DIR=$(CDPATH= cd -- "$SHARE_DIR" && pwd -P) ||
+        die "Could not resolve share directory: $SHARE_DIR"
+    validate_safe_path "Share directory" "$SHARE_DIR"
+
     if [ -L "$EXT_ROOT" ]; then
         die "Extension directory must not be a symbolic link: $EXT_ROOT"
+    fi
+    if [ -e "$EXT_ROOT" ] && [ ! -d "$EXT_ROOT" ]; then
+        die "Extension path is not a directory: $EXT_ROOT"
     fi
     mkdir -p "$EXT_ROOT" || die "Could not create extension directory: $EXT_ROOT"
     EXT_ROOT=$(CDPATH= cd -- "$EXT_ROOT" && pwd -P) ||
         die "Could not resolve extension directory: $EXT_ROOT"
     validate_safe_path "Extension directory" "$EXT_ROOT"
-    if ! NO_COLOR=1 "$INSTALL_DIR/wjd" browser build --output "$EXT_ROOT" >/dev/null; then
-        die "Could not build browser extensions into $EXT_ROOT"
-    fi
-    [ -f "$EXT_ROOT/chrome/manifest.json" ] && [ -f "$EXT_ROOT/chrome/guide.html" ] ||
-        die "Chrome extension build is incomplete in $EXT_ROOT/chrome"
-    [ -f "$EXT_ROOT/firefox/manifest.json" ] && [ -f "$EXT_ROOT/firefox/guide.html" ] ||
-        die "Firefox extension build is incomplete in $EXT_ROOT/firefox"
-    say "  built extension: $EXT_ROOT/chrome"
-    say "  built extension: $EXT_ROOT/firefox"
+
+    for asset in README.md LICENSE guide.html guide.css guide.js; do
+        copy_public_file "$PKG_DIR/$asset" "$SHARE_DIR/$asset"
+    done
+    replace_public_dir "$PKG_DIR/icons" "$SHARE_DIR/icons"
+    replace_public_dir "$PKG_DIR/extension/chrome" "$EXT_ROOT/chrome"
+    replace_public_dir "$PKG_DIR/extension/firefox" "$EXT_ROOT/firefox"
+
+    say "  installed extension: $EXT_ROOT/chrome"
+    say "  installed extension: $EXT_ROOT/firefox"
+    say "  installed guide:     $SHARE_DIR/guide.html"
 }
 
 shell_single_quote() {
@@ -551,8 +620,7 @@ check_clipboard_helpers() {
 }
 
 maybe_open_guide() {
-    guide_root=$(CDPATH= cd -- "$EXT_ROOT/chrome" 2>/dev/null && pwd -P) || return 0
-    guide_file="$guide_root/guide.html"
+    guide_file="$SHARE_DIR/guide.html"
     [ -f "$guide_file" ] && [ ! -L "$guide_file" ] || return 0
     case "$guide_file" in
         /*) ;;
@@ -629,50 +697,25 @@ main() {
     TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/wjd-install.XXXXXX") ||
         die "Could not create a temporary directory."
 
-    step 1 6 "Detecting platform"
+    step 1 5 "Detecting platform"
     if detect_target; then
-        if [ "$FROM_SOURCE" -eq 1 ]; then
-            say "  ${OS_NAME}/${ARCH_NAME} (building from local source)"
-        else
-            say "  ${OS_NAME}/${ARCH_NAME} -> ${TARGET}"
-        fi
+        say "  ${OS_NAME}/${ARCH_NAME} -> preferred target ${TARGET_CANDIDATES%% *}"
     else
-        say "  ${OS_NAME:-unknown}/${ARCH_NAME:-unknown} (no prebuilt release)"
+        die "Unsupported platform ${OS_NAME:-unknown}/${ARCH_NAME:-unknown}. Prebuilt releases support Linux x86_64 and macOS x86_64/arm64; build manually with Cargo from source if needed."
     fi
 
-    if [ "$FROM_SOURCE" -eq 1 ]; then
-        step 2 6 "Building from source"
-        build_from_source
-        resolved_binary="$BUILT_BINARY"
-    elif [ -n "$TARGET" ]; then
-        step 2 6 "Downloading and verifying release"
-        rc=0
-        prepare_release || rc=$?
-        if [ "$rc" -eq 2 ]; then
-            try_source_fallback "No prebuilt release binary exists for $TARGET"
-            resolved_binary="$BUILT_BINARY"
-        elif [ "$rc" -ne 0 ]; then
-            die "Could not prepare the release download."
-        else
-            resolved_binary="$STAGED_RELEASE_BINARY"
-        fi
-    else
-        step 2 6 "Building from source"
-        try_source_fallback "No prebuilt release binary exists for ${OS_NAME:-unknown}/${ARCH_NAME:-unknown}"
-        resolved_binary="$BUILT_BINARY"
-    fi
+    step 2 5 "Downloading, verifying, and extracting prebuilt release"
+    prepare_release
 
-    step 3 6 "Installing wjd binary"
-    install_binary "$resolved_binary"
+    step 3 5 "Installing wjd and bundled extension/guide assets"
+    install_binary
+    install_assets
 
-    step 4 6 "Building browser extensions locally"
-    install_extension
-
-    step 5 6 "Configuring PATH and browser bridge"
+    step 4 5 "Configuring PATH and browser bridge"
     update_path
     register_browser_host
 
-    step 6 6 "Finishing setup"
+    step 5 5 "Finishing setup"
     version=""
     version=$(NO_COLOR=1 "$INSTALL_DIR/wjd" --version 2>/dev/null) || version=""
     if [ -n "$version" ]; then
@@ -682,6 +725,7 @@ main() {
     maybe_open_guide
 
     say ""
+    say "wjd ready: $INSTALL_DIR/wjd"
     say "Next steps:"
     say "  1. Create your vault:        wjd init"
     say "  2. Add your first account:   wjd add github --gen"
@@ -692,7 +736,7 @@ main() {
     say "       Firefox:                 $EXT_ROOT/firefox/manifest.json"
     say "  6. Unlock for browser use:   wjd unlock --ttl 5"
     say '  7. Optional Bash prompt:     add eval "$(wjd shell-init bash)" to ~/.bashrc'
-    say "  Offline guide:               $EXT_ROOT/chrome/guide.html"
+    say "  Offline guide:               $SHARE_DIR/guide.html"
 }
 
 main "$@"

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "wjd password",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Local zero-knowledge password manager bridge for the encrypted wjd vault.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArjfV/MGCb5xHCHvrN3ldosV/gwtEshwfSbUoQ9LrmnRG/bwd8UqRl3LhDD2Kace0i1n/6G3y3XCI0crcNyqXB57sHFcbLdeq9abwGFjEpR7qVuIHGv8jZf8H2scuY14HV3alr87WkyNquffxI/5+H0xzaf2BRRddN3ePqZhfh+mbTpvNdPs21S8iiDPTfgyhtcTwRO1WzMaOOO93aQvuYkVGO42rVf/C9WCc2FtlruI9ASIvE+OmdxDs/MKs1uvkTiZ4OlcLWYBACsF8ONGefkvo/rR2g9gfQeStxilNgPbc4SAs71HFIXoWQwhv2g6zqKfqdo4A3837gIHA8z6E7QIDAQAB",
   "permissions": [

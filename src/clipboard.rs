@@ -319,6 +319,14 @@ fn clear_clipboard() -> bool {
         .unwrap_or(false)
 }
 
+fn clipboard_clear_command_args(delay_secs: u64) -> Vec<String> {
+    vec![
+        CLIPBOARD_CLEAR_COMMAND.to_string(),
+        "--delay".to_string(),
+        delay_secs.to_string(),
+    ]
+}
+
 /// Spawn a detached background process that waits `delay_secs` and clears the
 /// clipboard only when it still contains the secret whose SHA-256 digest is
 /// provided on the child's stdin. The secret itself is never placed in process
@@ -343,9 +351,7 @@ pub fn schedule_clipboard_clear_digest(digest: &str, delay_secs: u64) -> Result<
     let exe = env::current_exe()?;
     let mut command = Command::new(exe);
     command
-        .arg(CLIPBOARD_CLEAR_COMMAND)
-        .arg("--delay")
-        .arg(delay_secs.to_string())
+        .args(clipboard_clear_command_args(delay_secs))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -457,6 +463,67 @@ mod tests {
     fn invalid_digest_is_rejected_before_spawning() {
         assert!(schedule_clipboard_clear_digest("not-a-digest", 5).is_err());
         assert!(run_clipboard_clear_with_digest(0, Some("not-a-digest")).is_err());
+    }
+
+    #[test]
+    fn scheduler_command_line_only_passes_delay_and_reads_digest_from_stdin() {
+        let args = clipboard_clear_command_args(20);
+        assert_eq!(args, vec!["__clipboard-clear", "--delay", "20"]);
+        let digest = sha256_hex("super-secret");
+        assert!(args.iter().all(|arg| !arg.contains(&digest)));
+        assert!(args.iter().all(|arg| !arg.contains("--digest")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backend_passes_special_character_secret_only_via_stdin() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let stdin_capture = dir.path().join("stdin.bin");
+        let argv_capture = dir.path().join("argv.txt");
+        let script = dir.path().join("fake-clipboard");
+        let body = format!(
+            "#!/bin/sh\ncat > \"{}\"\nprintf '%s\\n' \"$@\" > \"{}\"\n",
+            stdin_capture.display(),
+            argv_capture.display()
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&script, perms).unwrap();
+
+        let secret = "p%&!$`'\"\\ $(touch pwned); echo 'x'";
+        let backend = Backend::Xclip(script.clone());
+        assert!(backend.write(secret).unwrap());
+        assert_eq!(fs::read_to_string(&stdin_capture).unwrap(), secret);
+        let argv = fs::read_to_string(&argv_capture).unwrap();
+        assert_eq!(argv, "-selection\nclipboard\n-in\n");
+        assert!(!argv.contains(secret));
+        assert!(!argv.contains("touch"));
+        assert!(!dir.path().join("pwned").exists());
+
+        let second = "% & ! $ \\ ` \" '";
+        assert!(backend.write(second).unwrap());
+        assert_eq!(fs::read_to_string(&stdin_capture).unwrap(), second);
+        assert_eq!(
+            fs::read_to_string(&argv_capture).unwrap(),
+            "-selection\nclipboard\n-in\n"
+        );
+
+        // The read path also uses fixed arguments and returns stdout verbatim.
+        let fake_paste = dir.path().join("fake-read");
+        fs::write(&fake_paste, "#!/bin/sh\nprintf 'read-secret'\n").unwrap();
+        let mut perms = fs::metadata(&fake_paste).unwrap().permissions();
+        perms.set_mode(0o700);
+        fs::set_permissions(&fake_paste, perms).unwrap();
+        let read_backend = Backend::WlClipboard {
+            copy: script,
+            paste: fake_paste,
+        };
+        let text = read_backend.read().unwrap().unwrap();
+        assert_eq!(text.as_str(), "read-secret");
     }
 
     #[test]

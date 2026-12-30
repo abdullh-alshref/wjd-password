@@ -23,8 +23,11 @@ use crate::ui::{self, Theme, VaultStatus, VERSION};
 
 const DEFAULT_SESSION_MINUTES: u64 = 5;
 const DEFAULT_AUDIT_DAYS: i64 = 90;
+const TTY_UNLOCK_ATTEMPTS: usize = 3;
+const UNLOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
 const MAX_ENTRY_NAME_CHARS: usize = 128;
 const MAX_USERNAME_CHARS: usize = 512;
+const MAX_PASSWORD_CHARS: usize = 4096;
 const MAX_URL_CHARS: usize = 2048;
 const MAX_NOTES_CHARS: usize = 20_000;
 const MAX_TAG_CHARS: usize = 64;
@@ -646,6 +649,11 @@ fn ask_new_master(prompt: &str) -> Result<Zeroizing<String>> {
     if first.is_empty() {
         return Err(Error::msg("Master password cannot be empty."));
     }
+    if first.chars().any(char::is_control) {
+        return Err(Error::msg(
+            "Master password must not contain control characters.",
+        ));
+    }
     if is_tty() {
         let second = prompt_secret("Confirm Master Password: ")?;
         if *first != *second {
@@ -664,6 +672,14 @@ fn ask_manual_password() -> Result<Zeroizing<String>> {
     let first = prompt_secret("Password: ")?;
     if first.is_empty() {
         return Err(Error::msg("Password cannot be empty."));
+    }
+    if first.chars().count() > MAX_PASSWORD_CHARS {
+        return Err(Error::msg(format!(
+            "Password is too long (maximum {MAX_PASSWORD_CHARS} characters)."
+        )));
+    }
+    if first.chars().any(char::is_control) {
+        return Err(Error::msg("Password must not contain control characters."));
     }
     if is_tty() {
         let second = prompt_secret("Confirm Password: ")?;
@@ -770,7 +786,7 @@ fn unlock_vault(paths: &DataPaths) -> Result<UnlockedVault> {
     }
 
     let theme = Theme::stderr();
-    let attempts = if is_tty() { 3 } else { 1 };
+    let attempts = if is_tty() { TTY_UNLOCK_ATTEMPTS } else { 1 };
     for attempt in 0..attempts {
         let password = prompt_secret("Master Password: ")?;
         match storage::load_vault_with_password(paths, &password) {
@@ -788,6 +804,7 @@ fn unlock_vault(paths: &DataPaths) -> Result<UnlockedVault> {
                         &theme,
                         "Invalid master password or vault was tampered with.",
                     );
+                    std::thread::sleep(UNLOCK_RETRY_DELAY);
                     continue;
                 }
                 return Err(Error::msg(
@@ -935,32 +952,31 @@ pub fn run(args: Vec<String>) -> i32 {
 
 fn run_clipboard_clear_command(args: &[String]) -> i32 {
     let mut delay = 0u64;
-    let mut digest: Option<String> = None;
     let mut index = 0usize;
     while index < args.len() {
         let arg = args[index].as_str();
         if let Some(value) = arg.strip_prefix("--delay=") {
-            if let Ok(parsed) = value.parse::<u64>() {
-                delay = parsed;
-            }
-        } else if let Some(value) = arg.strip_prefix("--digest=") {
-            digest = Some(value.to_string());
+            let Ok(parsed) = value.parse::<u64>() else {
+                return 1;
+            };
+            delay = parsed;
         } else if arg == "--delay" {
             index += 1;
-            if let Some(value) = args.get(index) {
-                if let Ok(parsed) = value.parse::<u64>() {
-                    delay = parsed;
-                }
-            }
-        } else if arg == "--digest" {
-            index += 1;
-            if let Some(value) = args.get(index) {
-                digest = Some(value.clone());
-            }
+            let Some(value) = args.get(index) else {
+                return 1;
+            };
+            let Ok(parsed) = value.parse::<u64>() else {
+                return 1;
+            };
+            delay = parsed;
+        } else {
+            // The digest is read from stdin only and is never accepted in
+            // process arguments (which are visible in `ps` and shell history).
+            return 1;
         }
         index += 1;
     }
-    match clipboard::run_clipboard_clear_with_digest(delay, digest.as_deref()) {
+    match clipboard::run_clipboard_clear_with_digest(delay, None) {
         Ok(()) => 0,
         Err(_) => 1,
     }
@@ -1035,7 +1051,7 @@ fn cmd_unlock(args: UnlockArgs) -> Result<i32> {
         return Err(Error::msg("Vault not found. Run: wjd init"));
     }
     let theme = Theme::stdout();
-    let attempts = if is_tty() { 3 } else { 1 };
+    let attempts = if is_tty() { TTY_UNLOCK_ATTEMPTS } else { 1 };
     for attempt in 0..attempts {
         let master = prompt_secret("Master Password: ")?;
         match storage::load_vault_with_password(&paths, &master) {
@@ -1069,6 +1085,7 @@ fn cmd_unlock(args: UnlockArgs) -> Result<i32> {
                         &Theme::stderr(),
                         "Invalid master password or vault was tampered with.",
                     );
+                    std::thread::sleep(UNLOCK_RETRY_DELAY);
                     continue;
                 }
                 return Err(Error::msg(

@@ -306,6 +306,9 @@ pub fn serialize_vault(vault: &mut Vault) -> Result<Zeroizing<Vec<u8>>> {
 }
 
 pub fn vault_exists(paths: &DataPaths) -> bool {
+    if platform::ensure_no_symlink_components(&paths.vault_path).is_err() {
+        return false;
+    }
     fs::symlink_metadata(&paths.vault_path)
         .map(|meta| meta.file_type().is_file())
         .unwrap_or(false)
@@ -710,6 +713,58 @@ mod tests {
         fs::write(&paths.session_path, b"{not json").unwrap();
         assert!(get_active_session(&paths).unwrap().is_none());
         assert!(!paths.session_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn data_home_symlinks_and_swaps_are_rejected_for_vault_and_session_paths() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real_home = dir.path().join("real-home");
+        fs::create_dir(&real_home).unwrap();
+        let linked_home = dir.path().join("linked-home");
+        symlink(&real_home, &linked_home).unwrap();
+        let paths = DataPaths::with_base(&linked_home);
+        let keys = crypto::derive_keys("pw", &[7u8; SALT_LEN], TEST_KDF).unwrap();
+
+        assert!(paths.ensure_data_dir().is_err());
+        assert!(create_session(&paths, &keys, 60).is_err());
+        let mut vault = Vault::new();
+        assert!(save_new_vault_with_password(
+            &paths,
+            &mut vault,
+            "master-pw-12345",
+            TEST_KDF,
+            false
+        )
+        .is_err());
+        assert!(!real_home.join("vault.enc").exists());
+        assert!(!real_home.join("session.json").exists());
+
+        // A nested `WJD_HOME` directory swapped for a symlink is refused too.
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let nested = parent.join(".wjd_pass");
+        symlink(&real_home, &nested).unwrap();
+        let nested_paths = DataPaths::with_base(&nested);
+        assert!(save_new_vault_with_password(
+            &nested_paths,
+            &mut vault,
+            "master-pw-12345",
+            TEST_KDF,
+            false
+        )
+        .is_err());
+        assert!(!real_home.join("vault.enc").exists());
+
+        // Existing files behind the symlinked ancestor are invisible/unreadable.
+        fs::write(real_home.join("vault.enc"), b"placeholder").unwrap();
+        assert!(!vault_exists(&paths));
+        assert!(read_vault_blob(&paths).is_err());
+        assert_eq!(
+            fs::read(real_home.join("vault.enc")).unwrap(),
+            b"placeholder"
+        );
     }
 
     #[cfg(unix)]

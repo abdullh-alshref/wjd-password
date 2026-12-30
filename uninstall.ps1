@@ -12,8 +12,8 @@ if ([string]::IsNullOrWhiteSpace($LocalAppData)) {
     $LocalAppData = Join-Path $env:USERPROFILE "AppData\Local"
 }
 
-$InstallDir = Join-Path $LocalAppData "wjd-password\bin"
-$ExtensionDir = Join-Path $LocalAppData "wjd-password\extension"
+$InstallDir = Join-Path $LocalAppData "wjd"
+$ExtensionDir = Join-Path $InstallDir "extension"
 $PurgeVault = $false
 $DataHome = if ([string]::IsNullOrWhiteSpace($env:WJD_HOME)) {
     Join-Path $env:USERPROFILE ".wjd_pass"
@@ -236,17 +236,26 @@ if (Test-Path -LiteralPath $ExtensionDir) {
     Write-Say "Removed extension: $ExtensionDir"
 }
 
+# Remove packaged guide/docs/icon assets installed alongside wjd.exe.
+foreach ($AssetFile in @("README.md", "LICENSE", "guide.html", "guide.css", "guide.js")) {
+    $AssetPath = Join-Path $InstallDir $AssetFile
+    if (Test-Path -LiteralPath $AssetPath) {
+        Remove-Item -LiteralPath $AssetPath -Force -ErrorAction SilentlyContinue
+    }
+}
+$IconsDir = Join-Path $InstallDir "icons"
+if (Test-Path -LiteralPath $IconsDir) {
+    Remove-Item -LiteralPath $IconsDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+$GuideDir = Join-Path $InstallDir "guide"
+if (Test-Path -LiteralPath $GuideDir) {
+    Remove-Item -LiteralPath $GuideDir -Recurse -Force -ErrorAction SilentlyContinue
+}
+
 if (Test-Path -LiteralPath $InstallDir) {
     $Remaining = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)
     if ($Remaining.Count -eq 0) {
         Remove-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
-    }
-}
-$AppRoot = Split-Path -Parent $InstallDir
-if ((Split-Path -Leaf $AppRoot) -ieq "wjd-password" -and (Test-Path -LiteralPath $AppRoot)) {
-    $Remaining = @(Get-ChildItem -LiteralPath $AppRoot -Force -ErrorAction SilentlyContinue)
-    if ($Remaining.Count -eq 0) {
-        Remove-Item -LiteralPath $AppRoot -Force -ErrorAction SilentlyContinue
     }
 }
 

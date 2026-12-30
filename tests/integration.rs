@@ -195,7 +195,7 @@ fn banner_shows_required_branding_and_respects_no_color_and_width() {
     let target = wjd_password::ui::build_target();
     for needle in [
         "WJD",
-        "v0.6.0",
+        "v0.6.1",
         "Abdullah Shaker",
         "https://github.com/abdullh-alshref/wjd-password",
         target,
@@ -286,7 +286,7 @@ fn banner_shows_required_branding_and_respects_no_color_and_width() {
     let narrow = stdout_text(&output);
     for needle in [
         "WJD",
-        "v0.6.0",
+        "v0.6.1",
         "Abdullah Shaker",
         "NOT INITIALIZED",
         "VAULT",
@@ -305,7 +305,7 @@ fn banner_shows_required_branding_and_respects_no_color_and_width() {
     assert!(!narrow.contains('\u{1b}'));
 
     let version = sb.run_ok(&["--version"], None);
-    assert!(version.contains("wjd password v0.6.0"));
+    assert!(version.contains("wjd password v0.6.1"));
 }
 
 #[test]
@@ -404,9 +404,12 @@ fn full_cli_lifecycle_vault_session_backup_audit_rekey() {
     assert!(sb
         .run_err(&["unlock", "--ttl", "0"], None)
         .contains("at least 1 minute"));
-    let wrong = sb.run(&["unlock"], Some("totally-wrong-master-password\n"));
+    let wrong_secret = "totally-wrong-master-password";
+    let wrong = sb.run(&["unlock"], Some(&format!("{wrong_secret}\n")));
     assert!(!wrong.status.success());
-    assert!(String::from_utf8_lossy(&wrong.stderr).contains("Invalid master password"));
+    let wrong_stderr = String::from_utf8_lossy(&wrong.stderr);
+    assert!(wrong_stderr.contains("Invalid master password"));
+    assert!(!wrong_stderr.contains(wrong_secret));
     assert!(!sb.session_path().exists());
 
     let unlock = sb.run(&["unlock", "--ttl", "5"], Some(&format!("{MASTER}\n")));
@@ -1658,4 +1661,223 @@ fn bash_prompt_snippet_is_safe_idempotent_and_non_secret() {
     assert!(output.status.success());
     assert!(output.stderr.is_empty());
     assert_eq!(stdout_text(&output).trim(), "TTL=");
+}
+
+#[test]
+fn special_characters_control_bytes_long_values_and_traversal_names_are_confined() {
+    let sb = Sandbox::new();
+    sb.seed_vault(&[]);
+    let special_username = "u%&!$`'\"\\ name";
+    let special_password = "P%&!$`'\"\\ $(touch pwned) ; echo x";
+
+    let added = sb.run(
+        &[
+            "add",
+            "special.test",
+            "--manual",
+            "-u",
+            special_username,
+            "--url",
+            "https://special.test",
+            "--no-copy",
+        ],
+        Some(&format!("{special_password}\n")),
+    );
+    assert!(
+        added.status.success(),
+        "manual add failed: {added:?}\n{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+    assert_eq!(
+        sb.run_ok(&["get", "special.test", "--field", "password"], None)
+            .trim(),
+        special_password
+    );
+    assert_eq!(
+        sb.run_ok(&["get", "special.test", "--field", "username"], None)
+            .trim(),
+        special_username
+    );
+    assert!(!sb.dir.path().join("pwned").exists());
+
+    let bad_username = sb.run_err(&["add", "bad-user", "-u", "bad\nuser", "--no-copy"], None);
+    assert!(bad_username.contains("Username"), "{bad_username}");
+    let bad_password = sb.run_err(
+        &["add", "bad-pass", "--manual", "--no-copy"],
+        Some("bad\u{0000}pass\n"),
+    );
+    assert!(
+        bad_password.contains("control characters"),
+        "{bad_password}"
+    );
+    let long_password = format!("{}\n", "p".repeat(4097));
+    let too_long_password = sb.run_err(
+        &["add", "long-pass", "--manual", "--no-copy"],
+        Some(&long_password),
+    );
+    assert!(
+        too_long_password.contains("too long"),
+        "{too_long_password}"
+    );
+    let long_username = "u".repeat(513);
+    let too_long_username = sb.run_err(
+        &["add", "long-user", "-u", &long_username, "--no-copy"],
+        None,
+    );
+    assert!(
+        too_long_username.contains("Username"),
+        "{too_long_username}"
+    );
+
+    // Entry names are vault map keys, never filesystem paths: traversal-like
+    // names stay encrypted inside the vault and create nothing outside it.
+    let traversal = sb.run(&["add", "../outside-escape", "--no-copy"], None);
+    assert!(traversal.status.success());
+    assert!(!sb.dir.path().join("outside-escape").exists());
+    assert!(sb.wjd_home().join("vault.enc").is_file());
+    assert_eq!(
+        sb.run_ok(&["get", "../outside-escape", "--field", "password"], None)
+            .trim()
+            .chars()
+            .count(),
+        24
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_wjd_home_is_rejected_by_cli_init() {
+    use std::os::unix::fs::symlink;
+    let sb = Sandbox::new();
+    let real = sb.dir.path().join("real-home");
+    fs::create_dir(&real).unwrap();
+    let link = sb.dir.path().join("linked-home");
+    symlink(&real, &link).unwrap();
+
+    let mut cmd = sb.command(&["init", "--no-open"]);
+    cmd.env("WJD_HOME", &link).stdin(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(format!("{MASTER}\n{MASTER}\n").as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(!real.join("vault.enc").exists());
+    assert!(!real.join("guide").exists());
+    assert!(!real.join("session.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn closed_stdout_pipe_does_not_panic_or_print_error_noise() {
+    let sb = Sandbox::new();
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg("\"$WJD_BIN\" --help | head -c 0")
+        .current_dir(sb.dir.path())
+        .env("WJD_BIN", BIN)
+        .env("WJD_HOME", sb.wjd_home())
+        .env("HOME", sb.home())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+    assert!(!stderr.contains("Broken pipe"), "stderr: {stderr}");
+}
+
+#[cfg(unix)]
+#[test]
+fn clipboard_clear_is_stdin_only_and_passes_special_characters_safely() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let sb = Sandbox::new();
+    let special = "P%&!$`'\"\\ ; $(touch pwned)";
+    sb.seed_vault(&[("special.test", "alice", special, "https://special.test")]);
+
+    let bin_dir = sb.dir.path().join("fake-bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let clip_path = sb.dir.path().join("clipboard.txt");
+    let args_log = sb.dir.path().join("args.log");
+    let fake_xclip = bin_dir.join("xclip");
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"{}\"\ncase \" $* \" in\n  *\" -out \"*) cat \"{}\" ;;\n  *\" -in \"*) cat > \"{}\" ;;\nesac\n",
+        args_log.display(),
+        clip_path.display(),
+        clip_path.display()
+    );
+    fs::write(&fake_xclip, script).unwrap();
+    let mut perms = fs::metadata(&fake_xclip).unwrap().permissions();
+    perms.set_mode(0o700);
+    fs::set_permissions(&fake_xclip, perms).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let envs = [
+        ("DISPLAY", ":0"),
+        ("PATH", path_env.as_str()),
+        ("WJD_CLIPBOARD_TTL", "0"),
+    ];
+
+    // `get` copies the special-character password through the backend's
+    // stdin; it never appears in argv or shell syntax.
+    let copied = sb.run_with_env(&["get", "special.test"], None, &envs);
+    assert!(
+        copied.status.success(),
+        "get copy failed: {}\n{}",
+        String::from_utf8_lossy(&copied.stdout),
+        String::from_utf8_lossy(&copied.stderr)
+    );
+    assert_eq!(fs::read_to_string(&clip_path).unwrap(), special);
+    assert!(!sb.dir.path().join("pwned").exists());
+    let log = fs::read_to_string(&args_log).unwrap();
+    assert!(log.contains("-selection clipboard -in"));
+    assert!(!log.contains(special));
+    assert!(!log.contains("touch"));
+
+    // Matching digest supplied on stdin clears the clipboard.
+    let digest = wjd_password::clipboard::sha256_hex(special);
+    let cleared = sb.run_with_env(
+        &["__clipboard-clear", "--delay", "0"],
+        Some(&format!("{digest}\n")),
+        &envs,
+    );
+    assert!(cleared.status.success(), "{cleared:?}");
+    assert_eq!(fs::read_to_string(&clip_path).unwrap(), "");
+    let log = fs::read_to_string(&args_log).unwrap();
+    assert!(!log.contains(&digest));
+    assert!(!log.contains(special));
+
+    // Non-matching digest leaves the clipboard untouched.
+    fs::write(&clip_path, special).unwrap();
+    let other_digest = wjd_password::clipboard::sha256_hex("some-other-secret");
+    let mismatched = sb.run_with_env(
+        &["__clipboard-clear", "--delay", "0"],
+        Some(&format!("{other_digest}\n")),
+        &envs,
+    );
+    assert!(mismatched.status.success());
+    assert_eq!(fs::read_to_string(&clip_path).unwrap(), special);
+
+    // Legacy argv digest is rejected before touching the clipboard.
+    let digest_arg = format!("--digest={digest}");
+    for args in [
+        vec![
+            "__clipboard-clear",
+            "--delay",
+            "0",
+            "--digest",
+            digest.as_str(),
+        ],
+        vec!["__clipboard-clear", "--delay=0", digest_arg.as_str()],
+    ] {
+        let rejected = sb.run_with_env(&args, Some(""), &envs);
+        assert!(!rejected.status.success());
+        assert_eq!(fs::read_to_string(&clip_path).unwrap(), special);
+    }
 }

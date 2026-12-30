@@ -2,6 +2,7 @@
 target/
 
 # Local vaults, sessions, backups, exports, and secrets must never be committed
+not.txt
 vault*
 session*
 backup*

@@ -704,8 +704,8 @@ mod tests {
             "\x1b[1;38;2;230;199;147;48;2;15;36;27m WJD \x1b[0m"
         );
         assert_eq!(
-            theme.version_badge(" v0.6.0 "),
-            "\x1b[1;38;2;143;224;168;48;2;11;13;12m v0.6.0 \x1b[0m"
+            theme.version_badge(" v0.6.1 "),
+            "\x1b[1;38;2;143;224;168;48;2;11;13;12m v0.6.1 \x1b[0m"
         );
         assert_eq!(
             theme.section(" VAULT "),
@@ -727,7 +727,7 @@ mod tests {
             plain.bold_red("x"),
             plain.pill("LOCKED", Pill::Locked),
             plain.wordmark(" WJD "),
-            plain.version_badge(" v0.6.0 "),
+            plain.version_badge(" v0.6.1 "),
             plain.section(" VAULT "),
         ] {
             assert!(!styled.contains('\u{1b}'));

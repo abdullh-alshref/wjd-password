@@ -1,13 +1,39 @@
 # wjd password
 
-[![Version](https://img.shields.io/badge/version-v0.6.0-0f241b?style=flat-square)](https://github.com/abdullh-alshref/wjd-password/releases)
+[![Version](https://img.shields.io/badge/version-v0.6.1-0f241b?style=flat-square)](https://github.com/abdullh-alshref/wjd-password/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.80%2B-5c3a21?style=flat-square)](https://www.rust-lang.org/)
 [![License](https://img.shields.io/badge/license-MIT-0b0d0c?style=flat-square)](https://opensource.org/license/mit)
-[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-0f241b?style=flat-square)](#install)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-0f241b?style=flat-square)](#quick-install)
 
 **A fast, private password manager that lives on your computer — one small Rust binary, an encrypted vault only you can open, and a browser extension that never phones home.**
 
 No account, no cloud, no telemetry, no subscription, and no background network calls. Your passwords and master password stay on your machine.
+
+---
+
+## Quick Install
+
+Prebuilt, standalone releases for Windows, Linux, and macOS. **No Rust, Cargo, compilers, Python, or admin/sudo rights required.**
+
+**Windows (PowerShell):**
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/install.ps1 | iex"
+```
+
+**Linux:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/install.sh | sh
+```
+
+**macOS:**
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/install.sh | sh
+```
+
+Each installer downloads the matching prebuilt archive and `checksums.txt`, verifies SHA-256 before extracting anything, installs per-user without `sudo`/Administrator, adds `wjd` to your user `PATH`, installs the bundled browser extension and offline guide assets, and registers the native messaging bridge.
 
 ---
 
@@ -29,36 +55,30 @@ Saved logins ──►  AES-256-GCM encrypted vault  ◄────────
 
 ---
 
-## Install
+## Install details
 
-One line, no Rust, no Cargo, no Administrator/sudo rights. The installer downloads only `checksums.txt` and the release binary archive, verifies SHA-256 before touching anything, and asks the verified binary to build the browser extensions locally.
-
-### Linux / macOS
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/install.sh | sh
-```
-
-### Windows (PowerShell)
-
-```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/abdullh-alshref/wjd-password/main/install.ps1 | iex"
-```
+The Quick Install one-liners fetch a **self-contained prebuilt release archive** for your platform — no Rust, Cargo, compilers, Python, or build tools are needed. The archive already includes the binary, both browser extension builds, offline guide assets, `README.md`, and `LICENSE`.
 
 What the installer does:
 
-1. Detects your OS and architecture (including Apple Silicon and macOS Rosetta).
-2. Downloads only `checksums.txt` and the matching binary archive, verifies SHA-256, and rejects unexpected or unsafe archive contents.
-3. Installs `wjd` per-user and updates PATH without sudo/admin.
-4. Builds both browser extensions locally with the verified binary and registers the native messaging bridge.
-5. Opens the offline quick-start guide once on a fresh install (skip with `--no-open` or `WJD_NO_GUIDE=1`).
+1. Detects OS and architecture (including Apple Silicon and macOS Rosetta). On Linux x86_64 it prefers the static `musl` build so the binary runs cleanly across glibc and musl distributions (Ubuntu/Debian, Fedora, Arch, openSUSE, Alpine, etc.); it falls back to the glibc `gnu` build only if the `musl` asset is absent for a release.
+2. Downloads `checksums.txt` and the matching standalone archive, verifies the archive's SHA-256 **before** extraction (fail closed), and validates every archive member against a strict allowlist.
+3. Installs `wjd` per-user without `sudo` or Administrator rights, updates your user `PATH` idempotently, installs the bundled extension/guide assets, and registers the native messaging bridge.
+4. Opens the offline quick-start guide once on a fresh install (skip with `--no-open` or `WJD_NO_GUIDE=1`; headless/SSH/root sessions print the local path instead).
 
 Default locations:
 
-| Platform | Binary | Extension builds |
+| Platform | Binary | Extension + guide assets |
 | --- | --- | --- |
-| Linux / macOS | `~/.local/bin/wjd` | `~/.local/share/wjd-password/extension/{chrome,firefox}` |
-| Windows | `%LOCALAPPDATA%\wjd-password\bin\wjd.exe` | `%LOCALAPPDATA%\wjd-password\extension\{chrome,firefox}` |
+| Linux / macOS | `~/.local/bin/wjd` | `~/.local/share/wjd-password/{extension/chrome,extension/firefox,guide.html,...}` |
+| Windows | `%LOCALAPPDATA%\wjd\wjd.exe` | `%LOCALAPPDATA%\wjd\{extension\chrome,extension\firefox,guide.html,...}` |
+
+Each standalone release archive contains:
+
+- `wjd` / `wjd.exe`
+- `extension/chrome/` and `extension/firefox/` (complete Manifest V3 builds)
+- `guide.html`, `guide.css`, `guide.js`, and `icons/` (offline quick-start guide)
+- `README.md` and `LICENSE`
 
 Open a new terminal / PowerShell window and check that it worked:
 
@@ -66,7 +86,7 @@ Open a new terminal / PowerShell window and check that it worked:
 wjd --version
 ```
 
-From a source checkout, `./install.sh --from-source` (or `.\install.ps1 --from-source` on Windows) builds locally instead.
+> Windows: the archive is a single `.zip`. `install.ps1` validates every entry against a strict allowlist, rejects traversal, duplicate, or unsafe entries, extracts cleanly into `%LOCALAPPDATA%\wjd`, and updates the user `PATH` without admin rights.
 
 ---
 
@@ -117,7 +137,7 @@ Useful extras: `wjd list` shows accounts without secrets, `wjd backup` creates a
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────┐
-│  WJD  password   v0.6.0                                                  │
+│  WJD  password   v0.6.1                                                  │
 │ Zero-knowledge password manager · by Abdullah Shaker                     │
 │ Build  x86_64-unknown-linux-gnu                                          │
 │ Repo   https://github.com/abdullh-alshref/wjd-password                   │
@@ -179,7 +199,7 @@ The extension is an optional helper for filling and copying credentials in your 
    `wjd browser install` writes the local native-messaging manifests for Chrome, Chromium, Edge, Brave, and Firefox, and prints the exact extension folders to select. If you move the `wjd` binary, rerun this command.
 
 2. **Load the extension.**
-   - **Chrome / Chromium / Edge / Brave:** open `chrome://extensions` (Edge: `edge://extensions`, Brave: `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `chrome` folder printed by `wjd browser install` (or the installer's extension folder: `~/.local/share/wjd-password/extension/chrome` on Linux/macOS, `%LOCALAPPDATA%\wjd-password\extension\chrome` on Windows).
+   - **Chrome / Chromium / Edge / Brave:** open `chrome://extensions` (Edge: `edge://extensions`, Brave: `brave://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `chrome` folder printed by `wjd browser install` (or the installer's extension folder: `~/.local/share/wjd-password/extension/chrome` on Linux/macOS, `%LOCALAPPDATA%\wjd\extension\chrome` on Windows).
    - **Firefox:** open `about:debugging#/runtime/this-firefox`, click **Load Temporary Add-on**, and select `manifest.json` in the printed `firefox` folder (or the installer's extension folder).
 
    The Chromium build has the stable extension ID `ndnoafheckiaomaloghjfafjaaaefjjj`.
@@ -191,8 +211,8 @@ The extension is an optional helper for filling and copying credentials in your 
 The same local guide is available in three places and works with no internet connection:
 
 - The browser extension opens its bundled `guide.html` tab once when newly installed (`runtime.onInstalled`, reason `install` — not on updates or restarts).
-- A fresh `wjd init` or fresh installer run opens the guide once. Skipped with `--no-open` or `WJD_NO_GUIDE=1`; in headless, SSH, root/Administrator, or non-GUI sessions it prints the local path instead of launching a browser.
-- A marker file (`~/.wjd_pass/.guide_shown`) keeps it quiet on later runs. The standalone copy is materialized at `~/.wjd_pass/guide/guide.html`; extension builds include `guide.html`, `guide.css`, and `guide.js`.
+- The installer installs the packaged guide assets (`guide.html`, `guide.css`, `guide.js`, `icons/`) and opens it once on a fresh install; a fresh `wjd init` also opens the guide once. Skip with `--no-open` or `WJD_NO_GUIDE=1`; in headless, SSH, root/Administrator, or non-GUI sessions the local path is printed instead of launching a browser.
+- A marker file (`~/.wjd_pass/.guide_shown`) keeps it quiet on later runs. The packaged guide lives at `~/.local/share/wjd-password/guide.html` (`%LOCALAPPDATA%\wjd\guide.html` on Windows); `wjd init` also materializes a standalone copy at `~/.wjd_pass/guide/guide.html`. Both extension builds include `guide.html`, `guide.css`, and `guide.js`.
 
 The guide is fully self-contained: no CDN, remote fonts, remote scripts, inline JavaScript, or storage APIs.
 
@@ -266,8 +286,8 @@ offset  size  field
 
 ### Supply chain and verification
 
-- Release `checksums.txt` contains SHA-256 hashes for all platform binary archives and extension zips. `install.sh`/`install.ps1` fail closed on missing/malformed entries or digest mismatch, validate archive members before extraction, and build extensions locally with the verified binary.
-- Tag releases build with `cargo build --release --locked --target ...`, reuse cached Rust artifacts, and package extensions from the Linux release artifact without recompiling. The release job verifies exact archive members, extension contents (including `guide.html`), regenerates and verifies `sha256sum -c checksums.txt`, and uses `contents: read` globally with `contents: write` only on the publishing job.
+- Release `checksums.txt` contains SHA-256 hashes for every standalone platform archive (Linux gnu + static musl, Windows x86_64, macOS x86_64/arm64) and both extension zips. `install.sh`/`install.ps1` fail closed on missing, malformed, duplicate, or mismatched checksum entries, verify the archive before extraction, and enforce a strict archive-member allowlist (regular files only, no traversal, absolute paths, duplicates, or unexpected entries).
+- Tag releases build `wjd` with `cargo build --release --locked --target ...` for all five targets (including `x86_64-unknown-linux-musl`, verified to have no dynamic `INTERP` segment), reuse cached Rust artifacts, materialize the extension builds once, and assemble standalone archives containing the binary, both extension builds, guide assets, `README.md`, and `LICENSE`. The release job re-verifies exact archive member sets and extension contents, regenerates and verifies `sha256sum -c checksums.txt`, and uses `contents: read` globally with `contents: write` only on the publishing job.
 - The repository test suite covers crypto round-trips/tamper detection, `zeroize` history, permissions/atomic writes/symlink safety, session expiry, clipboard digest matching, native protocol framing/origin/schema bounds, extension CSP/manifests, offline guide assets, installer/archive/workflow contracts, and end-to-end CLI lifecycles.
 
 </details>
@@ -286,6 +306,7 @@ Default vault location: `~/.wjd_pass/` (`%USERPROFILE%\.wjd_pass\` on Windows).
 | `~/.wjd_pass/backups/` | `0700` | Timestamped encrypted copies of `vault.enc`. |
 | `~/.wjd_pass/guide/` + `.guide_shown` | `0700` dir / `0600` marker | Offline quick-start guide copy and first-run marker. |
 | `~/.wjd_pass/extension/` | — | Extension builds created by `wjd browser install`. |
+| `~/.local/share/wjd-password/` | — | Installed standalone assets: `extension/{chrome,firefox}`, `guide.html` + assets, README, LICENSE. |
 | `~/.wjd_pass/native_host/` | — | Windows native host manifests. |
 
 Environment overrides: `WJD_HOME`, `WJD_VAULT_PATH`, `WJD_SESSION_PATH`, `WJD_BACKUP_DIR`, `WJD_CLIPBOARD_TTL`, `NO_COLOR`, `COLUMNS`, `WJD_NO_GUIDE`. Installers also honor `WJD_INSTALL_DIR`, `WJD_EXTENSION_DIR`, and `CARGO_TARGET_DIR` (source builds).
@@ -320,6 +341,9 @@ Run `wjd --help` or `wjd <command> --help` for full flags and aliases.
 **Can I use it completely offline?**
 Yes. After installation, creating, opening, editing, backing up, and using the vault and browser extension all happen locally with no network connection. The offline guide is bundled. Only the installer (or Cargo when building from source) downloads anything.
 
+**Do I need Rust or Cargo installed?**
+No. The installers download prebuilt standalone archives that contain the compiled binary plus extension, guide, license, and README assets. Rust/Cargo is only needed if you choose to build the project from source.
+
 **Does the browser extension ever see or transmit my master password?**
 No. You type your master password only in the terminal prompt. The extension and native host exchange session-scoped requests over local stdin/stdout pipes; the master password is never sent to the extension, stored in the extension, or transmitted over a network. The extension cannot prompt for or recover your master password.
 
@@ -339,7 +363,7 @@ Run `wjd browser install` (if you moved the binary), reload the extension, then 
 The vault is encrypted at rest, but an unlocked session and a logged-in user can be abused. Lock with `wjd lock` when you step away, set a short session TTL, and keep your operating system updated. No local password manager can protect against a fully compromised running session.
 
 **Which platforms have prebuilt releases?**
-Linux x86_64, Windows x86_64, and macOS x86_64/arm64. On Apple Silicon running under Rosetta, the installer picks the native arm64 build. Other targets can be built from source with Rust 1.80+.
+Linux x86_64 (static musl preferred, glibc gnu fallback), Windows x86_64, and macOS x86_64/arm64. On Apple Silicon running under Rosetta, the installer picks the native arm64 build. Prebuilt archives are standalone, so end users never need Rust or Cargo; other targets can be built from source with Rust 1.80+.
 
 **How do I opt out of the guide opening automatically?**
 Use `wjd init --no-open` / installer `--no-open`, or set `WJD_NO_GUIDE=1`. The local guide path is still printed if needed. Existing markers also keep repeated runs quiet.
@@ -400,12 +424,6 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release --locked
 
-# Install the release binary + extension from source (per-user, no sudo/admin):
-./install.sh --from-source
-
-# On Windows PowerShell:
-powershell -ExecutionPolicy Bypass -File .\install.ps1 --from-source
-
 # Package extension folders locally:
 cargo run --release --locked -- browser build --output dist
 ```
@@ -414,6 +432,7 @@ cargo run --release --locked -- browser build --output dist
 
 ```text
 Cargo.toml / Cargo.lock       Rust crate and locked dependency graph
+LICENSE                       MIT license (bundled in standalone archives)
 src/main.rs                   `wjd` binary entry point
 src/lib.rs                    Library exports
 src/cli.rs                    clap CLI, session-aware commands, prompts, output
@@ -436,7 +455,7 @@ scripts/generate_icons.py     offline deterministic icon generator (fixed output
 tests/integration.rs          end-to-end CLI, native host, and browser tests
 tests/release_assets.rs       installer, guide, and release workflow contracts
 .github/workflows/release.yml cross-platform cached builds + verified checksums
-install.sh / install.ps1      two-download installers (checksum + binary, local extension build)
+install.sh / install.ps1      zero-dependency prebuilt archive installers (checksum verified, bundled assets)
 uninstall.sh / uninstall.ps1  clean per-user uninstallers
 ```
 

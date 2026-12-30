@@ -3,7 +3,7 @@
 
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(not(unix))]
 use std::time::SystemTime;
 
@@ -81,24 +81,138 @@ pub fn home_dir() -> PathBuf {
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// Create a directory hierarchy and restrict the final directory to the user.
-/// Refuses to operate when the target itself is a symbolic link.
-pub fn secure_create_dir_all(path: &Path) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing to use symbolic link as private directory",
-            ));
+/// macOS ships `/var`, `/tmp`, and `/etc` as root-level symlinks into
+/// `/private`. Those fixed OS aliases are permitted so temporary directories
+/// and system paths keep working; every other symlink component is rejected.
+fn symlink_component_allowed(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut components = path.components();
+        matches!(components.next(), Some(Component::RootDir))
+            && matches!(
+                components.next(),
+                Some(Component::Normal(name)) if name == "var" || name == "tmp" || name == "etc"
+            )
+            && components.next().is_none()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn invalid_symlink_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "refusing to follow symbolic link in private path",
+    )
+}
+
+/// Check every existing component of `path` (including the final component)
+/// for symbolic links. Missing trailing components are allowed because callers
+/// may be about to create them.
+pub fn ensure_no_symlink_components(path: &Path) -> io::Result<()> {
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Prefix(prefix) => current.push(prefix.as_os_str()),
+            Component::RootDir => current.push(component.as_os_str()),
+            Component::ParentDir => current.push(".."),
+            Component::Normal(part) => current.push(part),
         }
-        if !meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "private directory path exists and is not a directory",
-            ));
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() && !symlink_component_allowed(&current) {
+                    return Err(invalid_symlink_error());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err),
         }
     }
-    fs::create_dir_all(path)?;
+    Ok(())
+}
+
+fn ensure_no_symlink_parents(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            return ensure_no_symlink_components(parent);
+        }
+    }
+    Ok(())
+}
+
+/// Create missing directory components one at a time with `create_dir`,
+/// refusing symbolic links (or non-directory files) at every existing
+/// intermediate component instead of letting `create_dir_all` follow them.
+fn create_dir_chain(path: &Path) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Ok(());
+    }
+    let mut current = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Prefix(prefix) => {
+                current.push(prefix.as_os_str());
+                continue;
+            }
+            Component::RootDir => {
+                current.push(component.as_os_str());
+                continue;
+            }
+            Component::ParentDir => {
+                current.push("..");
+                continue;
+            }
+            Component::Normal(part) => current.push(part),
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if symlink_component_allowed(&current) {
+                        if !fs::metadata(&current)?.is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::AlreadyExists,
+                                "path component is not a directory",
+                            ));
+                        }
+                    } else {
+                        return Err(invalid_symlink_error());
+                    }
+                } else if !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "path component exists and is not a directory",
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                match fs::create_dir(&current) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+                    Err(err) => return Err(err),
+                }
+                let meta = fs::symlink_metadata(&current)?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "directory path changed unexpectedly",
+                    ));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Create a directory hierarchy without following symbolic links and restrict
+/// the final directory to the user.
+pub fn secure_create_dir_all(path: &Path) -> io::Result<()> {
+    create_dir_chain(path)?;
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(io::Error::new(
@@ -131,6 +245,44 @@ pub fn private_file_permissions(path: &Path) -> io::Result<()> {
     apply_windows_acl(path, false)
 }
 
+/// Validate the current Windows account name before embedding it in an
+/// `icacls` grant argument. Rejects control characters and characters with
+/// special meaning to `icacls` or command-line parsing (`:`, `;`, `*`, `?`,
+/// quotes, path separators, and shell metacharacters) while still allowing
+/// ordinary local account names, spaces, and common punctuation.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_valid_windows_account_name(user: &str) -> bool {
+    !user.is_empty()
+        && user.chars().count() <= 256
+        && !user.starts_with('-')
+        && user.chars().all(|ch| {
+            !ch.is_control()
+                && (!ch.is_whitespace() || ch == ' ')
+                && !matches!(
+                    ch,
+                    '"' | '\''
+                        | '\\'
+                        | '/'
+                        | ':'
+                        | ';'
+                        | ','
+                        | '('
+                        | ')'
+                        | '&'
+                        | '|'
+                        | '<'
+                        | '>'
+                        | '%'
+                        | '!'
+                        | '^'
+                        | '*'
+                        | '?'
+                        | '='
+                        | '`'
+                )
+        })
+}
+
 /// Restrict a path to the current user on Windows using `icacls`. Fails
 /// closed when the ACL cannot be applied so secrets are never written with
 /// inherited permissions.
@@ -151,6 +303,12 @@ pub fn apply_windows_acl(path: &Path, is_dir: bool) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "USERNAME is empty; cannot apply a user-only Windows ACL",
+        ));
+    }
+    if !is_valid_windows_account_name(user) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "USERNAME contains unsupported characters; cannot apply a user-only Windows ACL",
         ));
     }
     let grant = if is_dir {
@@ -225,7 +383,22 @@ pub fn atomic_write_private(path: &Path, data: &[u8], secure_parent: bool) -> io
     if secure_parent {
         secure_create_dir_all(parent)?;
     } else {
-        fs::create_dir_all(parent)?;
+        create_dir_chain(parent)?;
+    }
+    ensure_no_symlink_parents(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(invalid_symlink_error());
+        }
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cannot overwrite a directory with a file",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
 
     let mut tmp_path = temp_path_for(path);
@@ -360,6 +533,7 @@ pub fn read_regular_file_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> io::Result<(Vec<u8>, FileIdentity)> {
+    ensure_no_symlink_parents(path)?;
     let link_meta = fs::symlink_metadata(path)?;
     if link_meta.file_type().is_symlink() {
         return Err(io::Error::new(
@@ -445,6 +619,7 @@ fn remove_if_same_identity(path: &Path, identity: &FileIdentity) -> io::Result<(
 /// Symbolic links are never followed: a link entry is unlinked by itself and
 /// its target is left untouched.
 pub fn secure_unlink(path: &Path) -> io::Result<()> {
+    ensure_no_symlink_parents(path)?;
     let link_meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -486,6 +661,7 @@ pub fn secure_unlink_if_unchanged(
     identity: &FileIdentity,
     expected: &[u8],
 ) -> io::Result<bool> {
+    ensure_no_symlink_parents(path)?;
     let link_meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -525,8 +701,9 @@ pub fn secure_unlink_if_unchanged(
 #[cfg(unix)]
 pub fn mode_bits(path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path)
+    fs::symlink_metadata(path)
         .ok()
+        .filter(|m| !m.file_type().is_symlink())
         .map(|m| m.permissions().mode() & 0o777)
 }
 
@@ -542,20 +719,51 @@ pub fn write_public_file(path: &Path, data: &[u8]) -> io::Result<()> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
+    create_dir_chain(parent)?;
+    ensure_no_symlink_parents(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "refusing to overwrite symbolic link",
             ));
         }
+        Ok(meta) if meta.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cannot overwrite a directory with a file",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
-    let tmp_path = temp_path_for(path);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)?;
+    let mut tmp_path = temp_path_for(path);
+    let mut file = {
+        let mut opened = None;
+        for _ in 0..4 {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => {
+                    opened = Some(file);
+                    break;
+                }
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    tmp_path = temp_path_for(path);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        opened.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate a unique temporary file",
+            )
+        })?
+    };
     let write_result = (|| -> io::Result<()> {
         file.write_all(data)?;
         file.flush()?;
@@ -569,6 +777,14 @@ pub fn write_public_file(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            if let Ok(dir) = File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
     }
     Ok(())
 }
@@ -629,8 +845,13 @@ pub fn windows_acl_diagnostic(path: &Path) -> io::Result<(bool, String)> {
         ));
     }
     let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    let user = std::env::var("USERNAME").unwrap_or_default();
-    let user = user.trim();
+    let raw_user = std::env::var("USERNAME").unwrap_or_default();
+    let trimmed_user = raw_user.trim();
+    let user = if is_valid_windows_account_name(trimmed_user) {
+        trimmed_user
+    } else {
+        ""
+    };
     let inherited = text.contains("(I)");
     let has_user = !user.is_empty() && text.to_lowercase().contains(&user.to_lowercase());
     let broad_principals = ["Everyone", "BUILTIN\\Users", "Authenticated Users"];
@@ -717,6 +938,118 @@ mod tests {
         symlink(&target, &link_file).unwrap();
         assert!(write_public_file(&link_file, b"new").is_err());
         assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert!(atomic_write_private(&link_file, b"new", false).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn intermediate_symlinks_are_rejected_for_reads_writes_dirs_and_unlinks() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("vault.enc"), b"keep").unwrap();
+        fs::write(real.join("manifest.json"), b"original").unwrap();
+        let link = dir.path().join("linked-parent");
+        symlink(&real, &link).unwrap();
+
+        let nested = link.join("vault.enc");
+        assert!(ensure_no_symlink_components(&nested).is_err());
+        assert!(read_regular_file_bounded(&nested, 1024).is_err());
+        assert!(atomic_write_private(&nested, b"overwrite", false).is_err());
+        assert_eq!(fs::read(real.join("vault.enc")).unwrap(), b"keep");
+        assert!(write_public_file(&link.join("public.txt"), b"x").is_err());
+        assert!(!real.join("public.txt").exists());
+        assert!(secure_create_dir_all(&link.join("nested-dir")).is_err());
+        assert!(!real.join("nested-dir").exists());
+        assert!(secure_unlink(&nested).is_err());
+        assert_eq!(fs::read(real.join("vault.enc")).unwrap(), b"keep");
+
+        // A symlink inside an otherwise real directory is rejected too.
+        let swapped = real.join("manifest.json");
+        fs::remove_file(&swapped).unwrap();
+        let elsewhere = dir.path().join("elsewhere.json");
+        fs::write(&elsewhere, b"target").unwrap();
+        symlink(&elsewhere, &swapped).unwrap();
+        assert!(write_public_file(&swapped, b"new").is_err());
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"target");
+    }
+
+    #[test]
+    fn atomic_public_writes_replace_atomically_without_temp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.enc");
+        fs::write(&path, b"old").unwrap();
+        let payload = vec![b'x'; 4096];
+        atomic_write_private(&path, &payload, true).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), payload);
+        #[cfg(unix)]
+        assert_eq!(mode_bits(&path), Some(0o600));
+        let leftovers: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        let public = dir.path().join("public.txt");
+        write_public_file(&public, b"one").unwrap();
+        write_public_file(&public, b"two").unwrap();
+        assert_eq!(fs::read(&public).unwrap(), b"two");
+        let nested = dir.path().join("a").join("b").join("public.txt");
+        write_public_file(&nested, b"nested").unwrap();
+        assert_eq!(fs::read(&nested).unwrap(), b"nested");
+
+        let directory_target = dir.path().join("target-dir");
+        fs::create_dir(&directory_target).unwrap();
+        assert!(write_public_file(&directory_target, b"nope").is_err());
+        assert!(atomic_write_private(&directory_target, b"nope", false).is_err());
+    }
+
+    #[test]
+    fn windows_acl_account_name_validation_rejects_injection_characters() {
+        assert!(is_valid_windows_account_name("Alice"));
+        assert!(is_valid_windows_account_name("alice.smith"));
+        assert!(is_valid_windows_account_name("John Doe"));
+        assert!(is_valid_windows_account_name("user_1-$@"));
+        for bad in [
+            "",
+            "-start",
+            "alice\nbob",
+            "alice\u{0000}bob",
+            "alice:bob",
+            "alice;bob",
+            "alice&calc",
+            "alice|bob",
+            "alice\"bob",
+            "alice'bob",
+            "alice(bob)",
+            "alice%PATH%",
+            "alice!bob",
+            "alice/bob",
+            "alice\\bob",
+        ] {
+            assert!(
+                !is_valid_windows_account_name(bad),
+                "must reject account name {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secure_unlink_overwrites_contents_before_unlinking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        let hardlink = dir.path().join("session-hardlink.json");
+        fs::write(&path, b"session-keys-secret").unwrap();
+        fs::hard_link(&path, &hardlink).unwrap();
+        secure_unlink(&path).unwrap();
+        assert!(!path.exists());
+        let remaining = fs::read(&hardlink).unwrap();
+        assert_eq!(remaining.len(), b"session-keys-secret".len());
+        assert!(remaining.iter().all(|byte| *byte == 0));
     }
 
     #[cfg(unix)]

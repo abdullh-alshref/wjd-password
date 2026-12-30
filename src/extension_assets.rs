@@ -182,7 +182,8 @@ fn write_build(target: &Path, manifest: &str) -> Result<()> {
             )));
         }
     }
-    fs::create_dir_all(target)?;
+    // `write_public_file` creates missing directories component-by-component
+    // without following symlinked intermediate paths.
     for (name, content) in EXTENSION_SOURCE_FILES {
         platform::write_public_file(&target.join(name), content.as_bytes())?;
     }
@@ -700,6 +701,17 @@ mod tests {
             let link = dir.path().join("guide-link");
             symlink(&real, &link).unwrap();
             assert!(write_guide_files(&link).is_err());
+
+            // Symlinked parent components are rejected for both guide and
+            // extension builds; nothing is written to the real target.
+            let real_parent = dir.path().join("real-parent");
+            fs::create_dir_all(&real_parent).unwrap();
+            let parent_link = dir.path().join("parent-link");
+            symlink(&real_parent, &parent_link).unwrap();
+            assert!(write_guide_files(&parent_link.join("guide")).is_err());
+            assert!(!real_parent.join("guide").exists());
+            assert!(build_extensions(&parent_link.join("ext")).is_err());
+            assert!(!real_parent.join("ext").exists());
         }
     }
 

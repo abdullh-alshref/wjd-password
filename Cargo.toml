@@ -1,6 +1,6 @@
 [package]
 name = "wjd-password"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 rust-version = "1.80"
 description = "Zero-knowledge local password manager CLI with an encrypted vault, timed sessions, and a browser extension native bridge"
